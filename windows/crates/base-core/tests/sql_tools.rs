@@ -1,6 +1,9 @@
 //! SQLTools.swift: lexer, formatter, parameters, aliases and snippets. Ported from SQLToolsTests (ToolsTests.swift).
 
+use std::collections::HashMap;
+
 use base_core::sql_tools::{self, TokenKind};
+use base_core::{DatabaseKind, Dialect};
 
 #[test]
 fn formatter() {
@@ -88,4 +91,60 @@ fn non_ascii_text_splits_lexes_and_formats() {
     // A backslash before a multi-byte char inside a string doesn't cut the char.
     let tricky = "select 'a\\é' x";
     assert_eq!(sql_tools::tokens(tricky).iter().map(|t| t.text.as_str()).collect::<String>(), tricky);
+}
+
+// MARK: Parameters, aliases and snippets
+
+fn values(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+#[test]
+fn parameters() {
+    let sql =
+        "select * from t where id = :id and name = :name and x::int > 0 and y = :id and z = ':nope' and a[1:2] = 1";
+    assert_eq!(sql_tools::parameters(sql), ["id", "name"]);
+    let bound =
+        sql_tools::bind(sql, &values(&[("id", "42"), ("name", "O'Brien")]), &Dialect::new(DatabaseKind::Postgres));
+    assert_eq!(
+        bound,
+        "select * from t where id = 42 and name = 'O''Brien' and x::int > 0 and y = 42 and z = ':nope' and a[1:2] = 1"
+    );
+    let my = Dialect::new(DatabaseKind::Mysql);
+    assert_eq!(sql_tools::bind("v = :v", &values(&[("v", "null")]), &my), "v = NULL");
+    assert_eq!(sql_tools::bind("v = :v", &values(&[("v", "=now()")]), &my), "v = now()");
+    assert_eq!(sql_tools::bind("v = :v", &values(&[("v", "007")]), &my), "v = '007'");
+    assert_eq!(sql_tools::bind("v = :v", &values(&[("v", " 0.5 ")]), &my), "v = 0.5");
+    assert_eq!(sql_tools::bind("v = :v, :w", &values(&[("v", "")]), &my), "v = '', :w", "unknown names stay");
+}
+
+#[test]
+fn aliases() {
+    let a = sql_tools::table_aliases(
+        "select o. from public.orders o join \"Customers\" as c on c.id = o.cid, items i where 1",
+    );
+    assert_eq!(a.get("o").map(String::as_str), Some("orders"));
+    assert_eq!(a.get("orders").map(String::as_str), Some("orders"));
+    assert_eq!(a.get("c").map(String::as_str), Some("Customers"));
+    assert_eq!(a.get("i").map(String::as_str), Some("items"));
+    assert_eq!(a.get("where"), None);
+    assert_eq!(
+        sql_tools::table_aliases("update accounts set x = 1").get("accounts").map(String::as_str),
+        Some("accounts")
+    );
+}
+
+#[test]
+fn snippets_expand_in_tab_order() {
+    let e = sql_tools::expand_snippet("SELECT ${2:*}\nFROM ${1:table};$0", "  ");
+    assert_eq!(e.text, "SELECT *\n  FROM table;");
+    assert_eq!(e.stops, [16..21, 7..8, 22..22]);
+    // Without $0 the last stop is the end; stops are byte ranges.
+    let e = sql_tools::expand_snippet("é ${1:ü} $x ${a:b}", "");
+    assert_eq!(e.text, "é ü $x ${a:b}");
+    assert_eq!(e.stops, [3..5, 15..15]);
+    let builtin = &sql_tools::BUILT_IN_SNIPPETS;
+    assert_eq!(builtin.len(), 11);
+    assert_eq!((builtin[0].trigger, builtin[0].name), ("sel", "Select rows"));
+    assert!(builtin.iter().all(|s| s.body.contains("${1")));
 }

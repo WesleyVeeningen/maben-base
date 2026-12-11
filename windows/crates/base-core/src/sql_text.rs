@@ -6,6 +6,9 @@ use std::ops::Range;
 
 use crate::model::{DatabaseKind, Family};
 
+/// Swift keeps these in an extension of SQLText in SQLTools.swift; they live in `sql_tools` next to the lexer.
+pub use crate::sql_tools::{bind, parameters, table_aliases};
+
 /// One statement of a script: where it is (untrimmed, as a byte range) and its text (trimmed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {

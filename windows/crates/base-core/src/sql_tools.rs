@@ -4,9 +4,10 @@
 //! unit from 128 up as part of a word, and every byte of a non-ASCII char is 128 or more, so the tokens are the same
 //! and always start and end on a char boundary.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use crate::dialect::trim_spaces;
+use crate::dialect::{parses_as_double, trim_spaces, Dialect};
 use crate::sql_text::KEYWORDS;
 
 /// What a token is. Strings, quoted names, comments and dollar-quoted bodies are kept whole.
@@ -454,3 +455,193 @@ fn in_between(tokens: &[SqlToken], i: usize) -> bool {
     }
     false
 }
+
+// MARK: - Parameters and aliases (an extension of SQLText in Swift)
+
+/// Named parameters like :customer_id, in order of first use. Casts (::int) and strings are skipped.
+pub fn parameters(sql: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tokens(sql)
+        .into_iter()
+        .filter(|t| t.kind == TokenKind::Param && t.text.starts_with(':'))
+        .map(|t| t.text[1..].to_string())
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
+}
+
+/// Puts values in for :name parameters. Numbers and NULL go in as they are, anything else as a quoted string.
+/// A value starting with = is used as raw SQL (=now()).
+pub fn bind(sql: &str, values: &HashMap<String, String>, dialect: &Dialect) -> String {
+    let mut out = String::with_capacity(sql.len());
+    for t in tokens(sql) {
+        let value =
+            (t.kind == TokenKind::Param).then(|| t.text.strip_prefix(':')).flatten().and_then(|n| values.get(n));
+        let Some(v) = value else {
+            out.push_str(&t.text);
+            continue;
+        };
+        let trimmed = trim_spaces(v);
+        if trimmed.to_uppercase() == "NULL" {
+            out.push_str("NULL");
+        } else if let Some(raw) = trimmed.strip_prefix('=') {
+            out.push_str(raw);
+        } else if parses_as_double(trimmed)
+            && !trimmed.is_empty()
+            && (!trimmed.starts_with('0') || trimmed == "0" || trimmed.starts_with("0."))
+        {
+            out.push_str(trimmed);
+        } else {
+            out.push_str(&dialect.literal(v));
+        }
+    }
+    out
+}
+
+/// Tables named in FROM, JOIN, UPDATE and INTO, by alias and by name (both lowercased) → table name.
+pub fn table_aliases(sql: &str) -> HashMap<String, String> {
+    let tokens: Vec<SqlToken> =
+        tokens(sql).into_iter().filter(|t| t.kind != TokenKind::Space && t.kind != TokenKind::Comment).collect();
+    let reserved: HashSet<String> =
+        KEYWORDS.iter().map(|k| k.to_lowercase()).chain(JOIN_WORDS.iter().map(|w| w.to_string())).collect();
+    let is_name = |t: &SqlToken| matches!(t.kind, TokenKind::Word | TokenKind::Quoted);
+    let is_reserved = |t: &SqlToken| t.kind == TokenKind::Word && reserved.contains(&t.text.to_lowercase());
+    let unquote = |t: &SqlToken| {
+        if t.kind != TokenKind::Quoted {
+            return t.text.clone();
+        }
+        let mut chars = t.text.chars();
+        chars.next();
+        chars.next_back();
+        chars.as_str().to_string()
+    };
+    let mut out = HashMap::new();
+    let mut i = 0;
+    let mut depth: i64 = 0;
+    // Paren depth of the FROM list we're in.
+    let mut from_depth: Option<i64> = None;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let w = lower(t);
+        if t.kind == TokenKind::Open {
+            depth += 1;
+        }
+        if t.kind == TokenKind::Close {
+            depth -= 1;
+            if from_depth.is_some_and(|f| depth < f) {
+                from_depth = None;
+            }
+        }
+        let starts = ["from", "join", "update", "into"].contains(&w.as_str());
+        let continues = from_depth == Some(depth) && t.kind == TokenKind::Comma;
+        if w == "from" {
+            from_depth = Some(depth);
+        } else if from_depth == Some(depth)
+            && (["where", "group", "order", "having", "limit", "union", "select", "returning"].contains(&w.as_str())
+                || t.kind == TokenKind::Semicolon)
+        {
+            from_depth = None;
+        }
+        let next = tokens.get(i + 1);
+        if (starts || continues)
+            && next.is_some_and(|n| is_name(n) && !(is_reserved(n) && n.text.to_lowercase() != "lateral"))
+        {
+            let mut j = i + 1;
+            let mut name = unquote(&tokens[j]);
+            while j + 2 < tokens.len() && tokens[j + 1].kind == TokenKind::Dot && is_name(&tokens[j + 2]) {
+                name = unquote(&tokens[j + 2]);
+                j += 2;
+            }
+            out.insert(name.to_lowercase(), name.clone());
+            let mut k = j + 1;
+            if tokens.get(k).is_some_and(|t| t.kind == TokenKind::Word && t.text.to_lowercase() == "as") {
+                k += 1;
+            }
+            if let Some(alias) = tokens.get(k).filter(|t| is_name(t) && !is_reserved(t)) {
+                out.insert(unquote(alias).to_lowercase(), name);
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+// MARK: - Snippets
+
+/// A snippet body with its placeholders filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expanded {
+    pub text: String,
+    /// Placeholder ranges (bytes, relative to the start) in the order Tab visits them; the last is $0 or the end.
+    pub stops: Vec<Range<usize>>,
+}
+
+/// `SnippetText.expand`: expands `${1:default}`, `${2}`, `$1` and `$0`. Indentation of the first line is repeated on
+/// following lines.
+pub fn expand_snippet(body: &str, indent: &str) -> Expanded {
+    let source = body.replace('\n', &format!("\n{indent}"));
+    let mut out = String::new();
+    let mut stops: Vec<(i64, Range<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < source.len() {
+        let rest = &source[i..];
+        if let Some(after) = rest.strip_prefix('$') {
+            if let Some(inner_start) = after.strip_prefix('{') {
+                if let Some(close) = inner_start.find('}') {
+                    let inner = &inner_start[..close];
+                    let (number, text) = inner.split_once(':').unwrap_or((inner, ""));
+                    if let Ok(n) = number.parse::<i64>() {
+                        let start = out.len();
+                        out.push_str(text);
+                        stops.push((n, start..out.len()));
+                        i += 2 + close + 1;
+                        continue;
+                    }
+                }
+            } else if let Some(digit) = after.chars().next().and_then(|c| c.to_digit(10)) {
+                stops.push((i64::from(digit), out.len()..out.len()));
+                i += 2;
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    let mut ordered: Vec<(i64, Range<usize>)> = stops.iter().filter(|(n, _)| *n > 0).cloned().collect();
+    ordered.sort_by_key(|(n, _)| *n);
+    let mut ordered: Vec<Range<usize>> = ordered.into_iter().map(|(_, r)| r).collect();
+    ordered.push(stops.iter().find(|(n, _)| *n == 0).map_or(out.len()..out.len(), |(_, r)| r.clone()));
+    Expanded { text: out, stops: ordered }
+}
+
+/// A snippet that comes with the app. The store keeps snippets as its own type, made from these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltInSnippet {
+    pub trigger: &'static str,
+    pub name: &'static str,
+    /// ${1:placeholder}, ${2}, … are visited with Tab; $0 is where the cursor ends.
+    pub body: &'static str,
+}
+
+const fn snippet(trigger: &'static str, name: &'static str, body: &'static str) -> BuiltInSnippet {
+    BuiltInSnippet { trigger, name, body }
+}
+
+pub const BUILT_IN_SNIPPETS: [BuiltInSnippet; 11] = [
+    snippet("sel", "Select rows", "SELECT ${2:*}\nFROM ${1:table}\nWHERE ${3:true}\nLIMIT ${4:100};$0"),
+    snippet("selc", "Count rows", "SELECT COUNT(*)\nFROM ${1:table}\nWHERE ${2:true};$0"),
+    snippet("selg", "Group and count", "SELECT ${2:column}, COUNT(*)\nFROM ${1:table}\nGROUP BY 1\nORDER BY 2 DESC;$0"),
+    snippet("join", "Join", "JOIN ${1:table} ON ${2:condition}$0"),
+    snippet("ins", "Insert a row", "INSERT INTO ${1:table} (${2:columns})\nVALUES (${3:values});$0"),
+    snippet("upd", "Update rows", "UPDATE ${1:table}\nSET ${2:column} = ${3:value}\nWHERE ${4:id = 1};$0"),
+    snippet("del", "Delete rows", "DELETE FROM ${1:table}\nWHERE ${2:id = 1};$0"),
+    snippet("cte", "WITH query", "WITH recent AS (\n  ${1:SELECT 1}\n)\nSELECT *\nFROM recent;$0"),
+    snippet(
+        "ct",
+        "Create table",
+        "CREATE TABLE ${1:name} (\n  id ${2:bigint} PRIMARY KEY,\n  ${3:column} ${4:text}$0\n);",
+    ),
+    snippet("idx", "Create index", "CREATE INDEX ${1:name} ON ${2:table} (${3:column});$0"),
+    snippet("case", "CASE expression", "CASE WHEN ${1:condition} THEN ${2:value} ELSE ${3:other} END$0"),
+];
