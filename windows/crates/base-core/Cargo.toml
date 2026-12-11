@@ -23,3 +23,6 @@ security-framework = { version = "3", optional = true }
 [features]
 # A development build on the Mac can keep secrets in the login keychain, under a service of its own.
 mac-keychain = ["dep:security-framework"]
+
+[dev-dependencies]
+tempfile = "3"
