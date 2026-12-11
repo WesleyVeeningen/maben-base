@@ -1,10 +1,10 @@
-//! Dialect.swift: how each engine's SQL looks. This file holds the shapes; the SQL building (quoting,
-//! literals, pages, filters, the statements for staged edits) is translated in wave 1 (Core-B).
+//! Dialect.swift: how an engine spells identifiers and values, and the SQL (or commands, for MongoDB and Redis) the
+//! app writes for it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::model::{DatabaseError, DatabaseKind, DbResult, Family, ResultColumn, TableRef};
+use crate::model::{DatabaseError, DatabaseKind, DbResult, EditorKind, Family, ResultColumn, TableRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Dialect {
@@ -52,6 +52,326 @@ impl Dialect {
         }
     }
 
+    pub fn quote(&self, identifier: &str) -> String {
+        match self.family() {
+            Family::Mysql => format!("`{}`", identifier.replace('`', "``")),
+            // Inside backticks, ClickHouse and BigQuery read a backslash as an escape, as they do in strings:
+            // a name ending in one would otherwise swallow the closing backtick.
+            Family::Bigquery | Family::Clickhouse => {
+                format!("`{}`", identifier.replace('\\', "\\\\").replace('`', "\\`"))
+            }
+            Family::Tsql => format!("[{}]", identifier.replace(']', "]]")),
+            Family::Mongo | Family::Redis => identifier.to_string(),
+            _ => format!("\"{}\"", identifier.replace('"', "\"\"")),
+        }
+    }
+
+    pub fn qualified(&self, table: &TableRef) -> String {
+        match table.schema.as_deref() {
+            Some(schema) if !schema.is_empty() => format!("{}.{}", self.quote(schema), self.quote(&table.name)),
+            _ => self.quote(&table.name),
+        }
+    }
+
+    /// Engines that won't compare a number column with a quoted string, so numbers go in bare.
+    pub fn strict_types(&self) -> bool {
+        matches!(self.family(), Family::Bigquery | Family::Clickhouse | Family::Cql)
+    }
+
+    /// A text value as a literal: `literal_typed(Some(value), false, None)`.
+    pub fn literal(&self, value: &str) -> String {
+        self.literal_typed(Some(value), false, None)
+    }
+
+    /// A value as a literal. Text the user typed is sent as a quoted string, which most engines cast to the
+    /// column's type (numbers, dates, JSON, UUIDs, booleans). Strict engines get numbers and booleans bare,
+    /// when `type_name` says the column is one. Binary columns take 0x… hex.
+    pub fn literal_typed(&self, value: Option<&str>, binary: bool, type_name: Option<&str>) -> String {
+        let Some(value) = value else { return "NULL".to_string() };
+        let family = self.family();
+        if binary {
+            if let Some(hex) = Self::hex_digits(value) {
+                return match family {
+                    // E'' so the backslash means the same whatever standard_conforming_strings is.
+                    Family::Postgres => format!("E'\\\\x{hex}'"),
+                    Family::Tsql | Family::Cql => format!("0x{hex}"),
+                    Family::Oracle => format!("HEXTORAW('{hex}')"),
+                    Family::Snowflake => format!("TO_BINARY('{hex}', 'HEX')"),
+                    Family::Bigquery => format!("FROM_HEX('{hex}')"),
+                    Family::Clickhouse => format!("unhex('{hex}')"),
+                    Family::Duckdb => format!("from_hex('{hex}')"),
+                    _ => format!("X'{hex}'"),
+                };
+            }
+        }
+        if self.strict_types() || family == Family::Tsql {
+            if let Some(type_name) = type_name {
+                let t = type_name.to_lowercase();
+                let trimmed = trim_spaces(value);
+                let kind = EditorKind::for_type(&t, None);
+                if kind == EditorKind::Number && parses_as_double(trimmed) {
+                    return trimmed.to_string();
+                }
+                let lower = trimmed.to_lowercase();
+                if kind == EditorKind::Boolean && (lower == "true" || lower == "false") {
+                    return if family == Family::Tsql {
+                        if lower == "true" { "1" } else { "0" }.to_string()
+                    } else {
+                        lower
+                    };
+                }
+                if family == Family::Cql && t.contains("uuid") && is_uuid(trimmed) {
+                    return trimmed.to_string();
+                }
+                // Collections, tuples and user types are written in CQL's own syntax, which is how the grid shows them.
+                if family == Family::Cql
+                    && ["list<", "set<", "map<", "tuple<", "frozen<", "udt"].iter().any(|p| t.starts_with(p))
+                    && trimmed.starts_with(['[', '{', '('])
+                {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        let doubled = value.replace('\'', "''");
+        match family {
+            // Backslash is an escape inside strings here: left alone, a value ending in one would take the
+            // closing quote with it and the rest of the statement would be read as part of the value.
+            Family::Mysql | Family::Clickhouse | Family::Snowflake => format!("'{}'", doubled.replace('\\', "\\\\")),
+            // A plain '…' takes backslashes as they are only while standard_conforming_strings is on, which
+            // a server or a session can turn off. E'…' reads the same either way, so it is used whenever
+            // the value has a backslash.
+            Family::Postgres if value.contains('\\') => format!("E'{}'", doubled.replace('\\', "\\\\")),
+            Family::Postgres => format!("'{doubled}'"),
+            Family::Bigquery => format!(
+                "'{}'",
+                value.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\r', "\\r")
+            ),
+            Family::Tsql => format!("N'{doubled}'"),
+            Family::Oracle => Self::oracle_literal(value),
+            Family::Mongo | Family::Redis => documents_and_keys_pending(self.kind),
+            // SQLite, DuckDB, CQL: a backslash is only a backslash, so only quotes are doubled.
+            _ => format!("'{doubled}'"),
+        }
+    }
+
+    /// An Oracle string with its line breaks and other control characters written as CHR(n), joined with ||.
+    /// Oracle statements go to SQL*Plus, which reads a line at a time and has commands of its own: a value
+    /// with a line break in it must not put a line of its own in front of SQL*Plus.
+    pub fn oracle_literal(value: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut run = String::new();
+        fn flush(run: &mut String, parts: &mut Vec<String>) {
+            if !run.is_empty() {
+                parts.push(format!("'{}'", run.replace('\'', "''")));
+                run.clear();
+            }
+        }
+        for c in value.chars() {
+            if is_control(c) {
+                flush(&mut run, &mut parts);
+                let n = c as u32;
+                parts.push(if n < 0x80 { format!("CHR({n})") } else { format!("UNISTR('\\{n:04X}')") });
+            } else {
+                run.push(c);
+            }
+        }
+        flush(&mut run, &mut parts);
+        if parts.is_empty() {
+            "''".to_string()
+        } else {
+            parts.join(" || ")
+        }
+    }
+
+    /// "0xABCD" or "\xabcd" → "ABCD", if the text is hex.
+    pub fn hex_digits(value: &str) -> Option<String> {
+        let digits = ["0x", "\\x", "0X"].iter().find_map(|p| value.strip_prefix(p))?;
+        (digits.len() % 2 == 0 && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digits.to_string())
+    }
+
+    // MARK: Browsing
+
+    pub fn select_page(
+        &self,
+        table: &TableRef,
+        filter: Option<&str>,
+        order: &[(String, bool)],
+        limit: usize,
+        offset: usize,
+    ) -> String {
+        let family = self.family();
+        if matches!(family, Family::Mongo | Family::Redis) {
+            documents_and_keys_pending(self.kind)
+        }
+        let filter = filter.filter(|f| !f.is_empty());
+        let mut sql = format!("SELECT * FROM {}", self.qualified(table));
+        if let Some(filter) = filter {
+            sql += &format!(" WHERE {filter}");
+        }
+        // CQL sorts only on clustering columns, so it's left to the server's order.
+        if !order.is_empty() && family != Family::Cql {
+            let by: Vec<String> = order
+                .iter()
+                .map(|(column, ascending)| self.quote(column) + if *ascending { " ASC" } else { " DESC" })
+                .collect();
+            sql += &format!(" ORDER BY {}", by.join(", "));
+        }
+        match family {
+            Family::Tsql => {
+                if order.is_empty() {
+                    sql += " ORDER BY (SELECT NULL)";
+                }
+                sql += &format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY");
+            }
+            Family::Oracle => sql += &format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+            Family::Cql => {
+                // No OFFSET in CQL: the driver reads offset + limit rows and drops the first ones.
+                sql = format!("/* skip {offset} */ {sql} LIMIT {}", offset + limit);
+                if filter.is_some() {
+                    sql += " ALLOW FILTERING"; // after LIMIT, as CQL wants
+                }
+            }
+            _ => {
+                sql += &format!(" LIMIT {limit}");
+                if offset > 0 {
+                    sql += &format!(" OFFSET {offset}");
+                }
+            }
+        }
+        sql
+    }
+
+    pub fn count(&self, table: &TableRef, filter: Option<&str>) -> String {
+        let family = self.family();
+        if matches!(family, Family::Mongo | Family::Redis) {
+            documents_and_keys_pending(self.kind)
+        }
+        let mut sql = format!("SELECT COUNT(*) FROM {}", self.qualified(table));
+        if let Some(filter) = filter.filter(|f| !f.is_empty()) {
+            sql += &format!(" WHERE {filter}{}", if family == Family::Cql { " ALLOW FILTERING" } else { "" });
+        }
+        sql
+    }
+
+    // MARK: Filters
+
+    pub fn condition(&self, filter: &Filter, type_name: Option<&str>) -> Option<String> {
+        if filter.column.is_empty() {
+            return None;
+        }
+        let family = self.family();
+        let column = (filter.column != Filter::ANY_COLUMN).then(|| self.quote(&filter.column));
+        let value = filter.value.as_str();
+        let like = |pattern: &str| pattern.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let text_of_raw = |col: &str| match family {
+            Family::Postgres => format!("{col}::text"),
+            Family::Mysql => format!("CAST({col} AS CHAR)"),
+            Family::Tsql => format!("CAST({col} AS NVARCHAR(MAX))"),
+            Family::Oracle => format!("TO_CHAR({col})"),
+            Family::Bigquery => format!("CAST({col} AS STRING)"),
+            Family::Clickhouse => format!("toString({col})"),
+            Family::Duckdb | Family::Snowflake => format!("CAST({col} AS VARCHAR)"),
+            Family::Cql => col.to_string(),
+            _ => format!("CAST({col} AS TEXT)"),
+        };
+        let like_op = if matches!(family, Family::Postgres | Family::Duckdb | Family::Snowflake | Family::Clickhouse) {
+            "ILIKE"
+        } else {
+            "LIKE"
+        };
+        // The one-backslash string, spelled the way this engine spells it.
+        let escape_clause = if matches!(family, Family::Mysql | Family::Bigquery | Family::Clickhouse | Family::Cql) {
+            String::new()
+        } else {
+            format!(" ESCAPE {}", self.literal("\\"))
+        };
+        let column = column?;
+        let lit = |v: &str| self.literal_typed(Some(v), false, type_name);
+        // "contains" ignores case everywhere: Oracle's and BigQuery's LIKE don't, so both sides go upper case.
+        let case_fold = matches!(family, Family::Oracle | Family::Bigquery);
+        let text_of = |col: &str| if case_fold { format!("UPPER({})", text_of_raw(col)) } else { text_of_raw(col) };
+        let pattern = |p: &str| if case_fold { format!("UPPER({})", self.literal(p)) } else { self.literal(p) };
+        let matching =
+            |not: &str, p: String| format!("{} {not}{like_op} {}{escape_clause}", text_of(&column), pattern(&p));
+        Some(match filter.op {
+            FilterOp::Equals => format!("{column} = {}", lit(value)),
+            FilterOp::NotEquals => format!("{column} <> {}", lit(value)),
+            FilterOp::Less => format!("{column} < {}", lit(value)),
+            FilterOp::Greater => format!("{column} > {}", lit(value)),
+            FilterOp::LessOrEqual => format!("{column} <= {}", lit(value)),
+            FilterOp::GreaterOrEqual => format!("{column} >= {}", lit(value)),
+            FilterOp::Contains => matching("", format!("%{}%", like(value))),
+            FilterOp::NotContains => matching("NOT ", format!("%{}%", like(value))),
+            FilterOp::StartsWith => matching("", format!("{}%", like(value))),
+            FilterOp::EndsWith => matching("", format!("%{}", like(value))),
+            FilterOp::IsNull => format!("{column} IS NULL"),
+            FilterOp::IsNotNull => format!("{column} IS NOT NULL"),
+            FilterOp::In => {
+                // Swift's split(separator:) leaves out empty pieces.
+                let items: Vec<String> =
+                    value.split(',').filter(|s| !s.is_empty()).map(|s| lit(trim_spaces(s))).collect();
+                if items.is_empty() {
+                    return None;
+                }
+                format!("{column} IN ({})", items.join(", "))
+            }
+            FilterOp::Sql => {
+                if value.trim().is_empty() {
+                    return None;
+                }
+                format!("({value})")
+            }
+        })
+    }
+
+    /// All enabled filters joined with AND. Free SQL filters are used as they are. `types` (column → type)
+    /// lets strict engines get bare numbers.
+    pub fn where_clause(&self, filters: &[Filter], types: &HashMap<String, String>) -> Option<String> {
+        if matches!(self.family(), Family::Mongo | Family::Redis) {
+            documents_and_keys_pending(self.kind)
+        }
+        let parts: Vec<String> = filters
+            .iter()
+            .filter(|f| f.enabled)
+            .filter_map(|f| {
+                if f.op == FilterOp::Sql {
+                    return self.condition(&Filter::new("sql", FilterOp::Sql, f.value.clone()), None);
+                }
+                self.condition(f, types.get(&f.column).map(String::as_str))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" AND "))
+    }
+
+    /// Rows as INSERT statements, for copying and SQL export.
+    pub fn insert_statements(
+        &self,
+        table: &TableRef,
+        columns: &[ResultColumn],
+        rows: &[Vec<Option<String>>],
+    ) -> Vec<String> {
+        let cols: Vec<String> = columns.iter().map(|c| self.quote(&c.name)).collect();
+        let cols = cols.join(", ");
+        let table = self.qualified(table);
+        rows.iter()
+            .map(|row| {
+                let vals: Vec<String> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let column = columns.get(i);
+                        self.literal_typed(
+                            v.as_deref(),
+                            column.is_some_and(|c| c.is_binary),
+                            column.map(|c| c.type_name.as_str()),
+                        )
+                    })
+                    .collect();
+                format!("INSERT INTO {table} ({cols}) VALUES ({});", vals.join(", "))
+            })
+            .collect()
+    }
+
     /// Whether the structure editor can change tables on this engine.
     pub fn supports_design(&self) -> bool {
         use DatabaseKind::*;
@@ -71,7 +391,55 @@ impl Dialect {
     }
 }
 
-fn next_id() -> u64 {
+/// Mongo and Redis write their own text (`MongoText`, `RedisText`), which arrives in wave 2, thread "Documents and
+/// keys". Until then no connection of either kind can open (the connector refuses them), so nothing reaches here;
+/// that thread replaces every call to this with the real one.
+fn documents_and_keys_pending(kind: DatabaseKind) -> ! {
+    unimplemented!("{} text arrives with wave 2 (Documents and keys)", kind.short_title())
+}
+
+/// `ConnectionConfig.isControl`: Unicode general category Cc, or a line or paragraph separator.
+pub(crate) fn is_control(c: char) -> bool {
+    c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// Swift's `.whitespaces` set (Zs and tab, no line breaks) trimmed from both ends.
+pub(crate) fn trim_spaces(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(c, '\t' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}')
+    })
+}
+
+/// Whether Swift's `Double(String)` reads the text: decimal (with exponent, inf, nan) or hex (0x1.8p3), no spaces.
+pub(crate) fn parses_as_double(s: &str) -> bool {
+    if s.parse::<f64>().is_ok() {
+        return true;
+    }
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) else { return false };
+    let (mantissa, exponent) = match hex.find(['p', 'P']) {
+        Some(i) => (&hex[..i], Some(&hex[i + 1..])),
+        None => (hex, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let hex_digits = |p: &str| p.bytes().all(|b| b.is_ascii_hexdigit());
+    let exponent_ok = exponent.is_none_or(|e| {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+    });
+    !(whole.is_empty() && fraction.is_empty()) && hex_digits(whole) && hex_digits(fraction) && exponent_ok
+}
+
+/// What Foundation's `UUID(uuidString:)` reads: 8-4-4-4-12 hex digits.
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
+}
+
+pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
