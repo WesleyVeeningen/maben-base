@@ -119,3 +119,252 @@ pub fn contains(haystack: &[u8], needle: &str) -> bool {
     let n = needle.as_bytes();
     !n.is_empty() && haystack.windows(n.len()).any(|w| w == n)
 }
+
+// MARK: TLS
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+/// Certificates for a test server.
+#[derive(Clone)]
+pub struct Pki {
+    /// What a user would choose as the CA file.
+    pub ca_pem: String,
+    pub ca_der: CertificateDer<'static>,
+    /// What the server presents, and its key (PKCS#8).
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: Vec<u8>,
+}
+
+fn params(name: &str, ca: bool) -> CertificateParams {
+    let mut p = CertificateParams::new(vec![name.to_string()]).unwrap();
+    p.distinguished_name.push(DnType::CommonName, name);
+    if ca {
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyCertSign];
+    }
+    p
+}
+
+impl Pki {
+    /// A certificate authority, and a server certificate for `name` that it signed.
+    pub fn ca_and_leaf(name: &str) -> Pki {
+        let ca =
+            CertifiedIssuer::self_signed(params("Maben Base test CA", true), KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut leaf = params(name, false);
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let cert = leaf.signed_by(&key, &ca).unwrap();
+        Pki { ca_pem: ca.pem(), ca_der: ca.der().clone(), chain: vec![cert.der().clone()], key: key.serialize_der() }
+    }
+
+    /// One self-signed certificate for `name` that is also marked as a CA, as `openssl req -x509` makes and as
+    /// WireTests.swift's server uses: the server presents the very certificate the user chose as the CA file.
+    pub fn self_signed_ca(name: &str) -> Pki {
+        Self::self_signed_ca_until(name, 2099)
+    }
+
+    /// The same, valid until the start of `year`.
+    pub fn self_signed_ca_until(name: &str, year: i32) -> Pki {
+        let key = KeyPair::generate().unwrap();
+        let mut p = params(name, true);
+        p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        p.not_after = rcgen::date_time_ymd(year, 1, 1);
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let cert = p.self_signed(&key).unwrap();
+        Pki {
+            ca_pem: cert.pem(),
+            ca_der: cert.der().clone(),
+            chain: vec![cert.der().clone()],
+            key: key.serialize_der(),
+        }
+    }
+
+    /// A client certificate signed by its own CA: (the CA, the certificate, its key as PKCS#8).
+    pub fn client() -> (CertificateDer<'static>, CertificateDer<'static>, Vec<u8>) {
+        let ca =
+            CertifiedIssuer::self_signed(params("Maben Base client CA", true), KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut leaf = params("mb-client", false);
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = leaf.signed_by(&key, &ca).unwrap();
+        (ca.der().clone(), cert.der().clone(), key.serialize_der())
+    }
+}
+
+/// A file in a folder of its own under the system's temporary folder.
+pub fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mb-tls-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// A .p12 holding a certificate and its key, as `openssl pkcs12 -export` makes.
+pub fn p12(cert: &CertificateDer<'static>, key: &[u8], password: &str) -> Vec<u8> {
+    use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
+    let chain = PrivateKeyChain::new(
+        vec![1u8],
+        PrivateKey::from_der(key).unwrap(),
+        [Certificate::from_der(cert.as_ref()).unwrap()],
+    );
+    let mut store = KeyStore::new();
+    store.add_entry("client", KeyStoreEntry::PrivateKeyChain(chain));
+    store.writer(password).write().unwrap()
+}
+
+#[derive(Clone)]
+pub struct Setup {
+    pub pki: Pki,
+    /// Answer each request with an HTTP page instead of collecting what arrives (`openssl s_server -www`).
+    pub www: bool,
+    /// Ask for a client certificate signed by this CA, and refuse the connection without one.
+    pub client_ca: Option<CertificateDer<'static>>,
+    pub alpn: Vec<Vec<u8>>,
+}
+
+impl Setup {
+    pub fn new(pki: Pki) -> Setup {
+        Setup { pki, www: false, client_ca: None, alpn: vec![] }
+    }
+}
+
+/// A TLS server on rustls, standing in for WireTests.swift's `openssl s_server`: it collects what arrives through
+/// TLS on every connection, which is how the tests see what reached it.
+pub struct TlsServer {
+    pub port: u16,
+    output: Arc<Mutex<Vec<u8>>>,
+    alpn: Arc<Mutex<Option<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl TlsServer {
+    pub fn start(setup: Setup) -> TlsServer {
+        #[allow(deprecated)] // the same provider as the app's, see net::tls::provider
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder =
+            ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap();
+        let builder = match &setup.client_ca {
+            Some(ca) => {
+                let mut roots = RootCertStore::empty();
+                roots.add(ca.clone()).unwrap();
+                builder.with_client_cert_verifier(
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap(),
+                )
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(setup.pki.key.clone()));
+        let mut config = builder.with_single_cert(setup.pki.chain.clone(), key).unwrap();
+        config.alpn_protocols = setup.alpn.clone();
+        let config = Arc::new(config);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server =
+            TlsServer { port, output: Arc::default(), alpn: Arc::default(), stop: Arc::new(AtomicBool::new(false)) };
+        let (output, alpn, stop, www) = (server.output.clone(), server.alpn.clone(), server.stop.clone(), setup.www);
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let (config, output, alpn) = (config.clone(), output.clone(), alpn.clone());
+                thread::spawn(move || serve(stream, config, www, output, alpn));
+            }
+        });
+        server
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    /// Whether `text` reaches the server within `seconds`.
+    pub fn arrives(&self, text: &str, seconds: f64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+        while Instant::now() < deadline {
+            if self.text().contains(text) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The application protocol the last handshake agreed on.
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        self.alpn.lock().unwrap().clone()
+    }
+}
+
+impl Drop for TlsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn serve(
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+    www: bool,
+    output: Arc<Mutex<Vec<u8>>>,
+    alpn: Arc<Mutex<Option<Vec<u8>>>>,
+) {
+    stream.set_nonblocking(false).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), stream);
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match tls.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                *alpn.lock().unwrap() = tls.conn.alpn_protocol().map(<[u8]>::to_vec);
+                output.lock().unwrap().extend_from_slice(&chunk[..n]);
+                request.extend_from_slice(&chunk[..n]);
+                if www && request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n";
+                    let _ = tls.write_all(page.as_bytes());
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A server that only speaks TLS 1.1: it answers the ClientHello with a TLS 1.1 ServerHello, or with the
+/// protocol_version alert, as SQL Server 2008-2014 without its TLS 1.2 update does.
+pub fn old_tls_server(alert: bool) -> FakeServer {
+    FakeServer::start(move |c| {
+        c.read_available(Duration::from_millis(300));
+        if alert {
+            c.write(&[0x15, 0x03, 0x02, 0x00, 0x02, 0x02, 0x46]);
+        } else {
+            // ServerHello: version 3.2 (TLS 1.1), a random, no session id, TLS_RSA_WITH_AES_128_CBC_SHA, no compression.
+            let mut hello = vec![0x03, 0x02];
+            hello.extend_from_slice(&[7u8; 32]);
+            hello.extend_from_slice(&[0x00, 0x00, 0x2F, 0x00]);
+            let mut handshake = vec![0x02, 0x00, 0x00, hello.len() as u8];
+            handshake.extend_from_slice(&hello);
+            let mut record = vec![0x16, 0x03, 0x02, 0x00, handshake.len() as u8];
+            record.extend_from_slice(&handshake);
+            c.write(&record);
+        }
+        c.read_available(Duration::from_millis(500));
+    })
+}

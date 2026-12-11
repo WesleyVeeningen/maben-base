@@ -12,6 +12,8 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 # Core-C: network, TLS and crypto (Apple's Security, CryptoKit, CommonCrypto and URLSession stand-ins).
+rustls-platform-verifier = "0.7"
+p12-keystore = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 sha1 = "0.11"

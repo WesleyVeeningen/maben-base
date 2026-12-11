@@ -7,8 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::ClientConnection;
+
+use super::tls;
+use crate::connection::Tls;
 use crate::driver::Canceller;
 use crate::model::{DatabaseError, DbResult};
+use crate::tls_options::TlsOptions;
 
 /// The most one message may ask us to read: a server can't make the app set aside more than this.
 pub const MAX_MESSAGE: usize = 1 << 30;
@@ -25,6 +30,8 @@ pub struct Socket {
     host: String,
     /// Shared with every `ShutdownHandle`, so a read that a cancel stopped says the connection was closed.
     closed: Arc<AtomicBool>,
+    tls: Option<Box<ClientConnection>>,
+    peer_verified: bool,
 }
 
 impl Socket {
@@ -67,6 +74,8 @@ impl Socket {
                         end: 0,
                         host: host.to_string(),
                         closed: Arc::new(AtomicBool::new(false)),
+                        tls: None,
+                        peer_verified: false,
                     });
                 }
                 Err(e) => last = e,
@@ -87,9 +96,84 @@ impl Socket {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Connects and starts TLS straight away, for engines that speak TLS from the first byte (Redis, MongoDB,
+    /// Cassandra, SQL Server's TDS 8 with `alpn` "tds/8.0").
+    pub fn connect_tls(host: &str, port: i64, options: &TlsOptions, alpn: &[&[u8]]) -> DbResult<Socket> {
+        let mut socket = Self::connect(host, port)?;
+        socket.start_tls_with_alpn(options, alpn)?;
+        Ok(socket)
+    }
+
     /// True once TLS is up: everything read and written from here on is encrypted.
     pub fn is_encrypted(&self) -> bool {
-        false
+        self.tls.is_some()
+    }
+
+    /// True when TLS is up and the server's certificate was checked (TLS Verify).
+    pub fn peer_verified(&self) -> bool {
+        self.peer_verified
+    }
+
+    /// The application protocol the handshake agreed on, when `alpn` offered some.
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.tls.as_ref()?.alpn_protocol().map(<[u8]>::to_vec)
+    }
+
+    /// Switches the open connection to TLS. The handshake runs here, and with TLS Verify the server's
+    /// certificate is checked here too, so nothing the caller writes afterwards can reach a server that
+    /// wasn't checked. Any failure closes the connection.
+    pub fn start_tls(&mut self, options: &TlsOptions) -> DbResult<()> {
+        self.start_tls_with_alpn(options, &[])
+    }
+
+    pub fn start_tls_with_alpn(&mut self, options: &TlsOptions, alpn: &[&[u8]]) -> DbResult<()> {
+        // Anything the server sent in the clear after agreeing to TLS would otherwise be read as if it had
+        // arrived through TLS, which lets someone on the path put words in the server's mouth.
+        if self.start != self.end || self.unread_on_the_wire() {
+            self.close();
+            return Err(DatabaseError::new("The server sent data before TLS started.")
+                .with_detail("The connection was closed, because that data can't be trusted."));
+        }
+        let verify = options.mode == Tls::Verify;
+        let peer = options.peer_name.clone().unwrap_or_else(|| self.host.clone());
+        match self.handshake(options, verify, alpn, &peer) {
+            Ok(connection) => {
+                self.tls = Some(Box::new(connection));
+                self.peer_verified = verify;
+                Ok(())
+            }
+            Err(e) => {
+                self.close();
+                Err(e)
+            }
+        }
+    }
+
+    fn handshake(
+        &mut self,
+        options: &TlsOptions,
+        verify: bool,
+        alpn: &[&[u8]],
+        peer: &str,
+    ) -> DbResult<ClientConnection> {
+        let config = tls::client_config(options, verify, alpn)?;
+        let mut connection = ClientConnection::new(config, tls::server_name(peer)?)
+            .map_err(|e| DatabaseError::new("TLS couldn't start.").with_detail(e.to_string()))?;
+        while connection.is_handshaking() {
+            connection.complete_io(&mut self.stream).map_err(|e| tls::handshake_error(&e, peer))?;
+        }
+        Ok(connection)
+    }
+
+    /// Whether the server already sent bytes we haven't read, without waiting for any.
+    fn unread_on_the_wire(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut probe = [0u8; 1];
+        let pending = matches!(self.stream.peek(&mut probe), Ok(n) if n > 0);
+        let _ = self.stream.set_nonblocking(false);
+        pending
     }
 
     /// A handle another thread can use to stop this connection, for a driver's `Canceller`.
@@ -107,7 +191,14 @@ impl Socket {
         if self.is_closed() {
             return Err(self.connection_error(None));
         }
-        self.stream.write_all(bytes).map_err(|e| self.connection_error(Some(e)))
+        let result = match self.tls.as_deref_mut() {
+            Some(tls) => {
+                let mut stream = rustls::Stream::new(tls, &mut self.stream);
+                stream.write_all(bytes).and_then(|_| stream.flush())
+            }
+            None => self.stream.write_all(bytes),
+        };
+        result.map_err(|e| self.connection_error(Some(e)))
     }
 
     /// Reads more into the buffer: at least one byte, or an error.
@@ -120,7 +211,12 @@ impl Socket {
             return Err(self.connection_error(None));
         }
         loop {
-            match self.stream.read(&mut self.buffer[self.end..]) {
+            let free = &mut self.buffer[self.end..];
+            let read = match self.tls.as_deref_mut() {
+                Some(tls) => rustls::Stream::new(tls, &mut self.stream).read(free),
+                None => self.stream.read(free),
+            };
+            match read {
                 Ok(0) => return Err(self.connection_error(None)),
                 Ok(n) => {
                     self.end += n;
@@ -164,7 +260,10 @@ impl Socket {
         }
         let e = DatabaseError::new("The connection was lost.");
         match error {
-            Some(error) => e.with_detail(error.to_string()),
+            Some(error) => match error.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+                Some(tls) => e.with_detail(tls.to_string()),
+                None => e.with_detail(error.to_string()),
+            },
             None => e,
         }
     }
@@ -172,6 +271,10 @@ impl Socket {
     pub fn close(&mut self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(tls) = self.tls.as_deref_mut() {
+            tls.send_close_notify();
+            let _ = tls.write_tls(&mut self.stream);
         }
         let _ = self.stream.shutdown(Shutdown::Both);
     }
