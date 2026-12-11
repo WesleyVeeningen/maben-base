@@ -3,6 +3,7 @@
 
 pub mod connection;
 pub mod connector;
+pub mod design;
 pub mod dialect;
 pub mod driver;
 pub mod model;
@@ -12,6 +13,7 @@ pub mod tls_options;
 
 pub use connection::{ConnectionConfig, Environment, SafeMode, Tls};
 pub use connector::Secrets;
+pub use design::{DesignColumn, DesignForeignKey, DesignIndex, TableDesign};
 pub use dialect::{ChangeSet, Dialect, Filter, FilterOp, Insert, Transactions};
 pub use driver::{rows, run_as_unit, Canceller, Driver};
 pub use model::*;
