@@ -7,6 +7,7 @@ pub mod dialect;
 pub mod driver;
 pub mod model;
 pub mod sql_text;
+pub mod sql_tools;
 pub mod tls_options;
 
 pub use connection::{ConnectionConfig, Environment, SafeMode, Tls};
