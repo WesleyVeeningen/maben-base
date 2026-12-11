@@ -41,9 +41,9 @@ wave plan `docs/superpowers/plans/2026-12-11-windows-port.md` (section "Core-C")
    `verify_with_your_own_ca_checks_the_name_too` (Task 3) uses exactly such a certificate, as the Swift test does.
 2. **Cancelling from another thread while a read is blocked** (socket and HTTP). Expected: the read returns an error at
    once, nothing panics. Tests: `a_shutdown_handle_stops_a_blocked_read` (Task 2), `cancel_stops_a_request_in_flight`
-   (Task 6).
+   (Task 5).
 3. **A redirect to another server** carries the token. Expected: not followed, the 3xx comes back as it is. Test:
-   `redirects_stay_on_the_same_server` (Task 6).
+   `redirects_stay_on_the_same_server` (Task 5).
 4. **A server that sends plain bytes right after agreeing to TLS.** Expected: "The server sent data before TLS
    started." and the socket is closed. Test: `plain_bytes_before_tls_end_the_connection` (Task 3).
 5. **A server that only speaks TLS 1.0/1.1**, either answering with a TLS 1.1 ServerHello or with a protocol_version

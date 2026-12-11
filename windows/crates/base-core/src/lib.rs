@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod der;
 pub mod dialect;
 pub mod driver;
+pub mod http;
 pub mod model;
 pub mod net;
 pub mod tls_options;

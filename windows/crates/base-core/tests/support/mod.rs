@@ -462,3 +462,81 @@ pub fn framed_tls_server_speaking(
     });
     (port, output)
 }
+
+// MARK: HTTP
+
+/// A plain HTTP server: one request per connection, answered by `handler` (which gets the request's head and
+/// body as text). Every request is kept, so a test can see what reached it.
+pub struct HttpServer {
+    pub port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl HttpServer {
+    pub fn start(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> HttpServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = HttpServer { port, requests: Arc::default(), stop: Arc::new(AtomicBool::new(false)) };
+        let (requests, stop, handler) = (server.requests.clone(), server.stop.clone(), Arc::new(handler));
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let (requests, handler) = (requests.clone(), handler.clone());
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let request = loop {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let length = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase().strip_prefix("content-length:").map(str::to_string)
+                                })
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if data.len() >= end + 4 + length {
+                                break text;
+                            }
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => data.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    requests.lock().unwrap().push(request.clone());
+                    let _ = stream.write_all(&handler(&request));
+                });
+            }
+        });
+        server
+    }
+
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// An HTTP/1.1 answer that closes the connection.
+pub fn http_answer(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.push_str(body);
+    out.into_bytes()
+}
