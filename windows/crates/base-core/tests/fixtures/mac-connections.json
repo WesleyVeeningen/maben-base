@@ -1,0 +1,54 @@
+[
+  {
+    "caFile" : "",
+    "clientCertFile" : "",
+    "database" : "shop",
+    "environment" : "production",
+    "futureThing" : 1,
+    "group" : "Clients\/Acme",
+    "host" : "db.example.com",
+    "id" : "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+    "kind" : "postgres",
+    "modified" : "2026-11-02T09:30:00Z",
+    "name" : "Acme production",
+    "options" : {
+
+    },
+    "port" : 5432,
+    "safeMode" : "confirmWrites",
+    "sshEnabled" : true,
+    "sshHost" : "bastion.example.com",
+    "sshKeyPath" : "~\/.ssh\/id_ed25519",
+    "sshPort" : 22,
+    "sshUsePassword" : false,
+    "sshUser" : "deploy",
+    "tls" : "verify",
+    "user" : "app"
+  },
+  {
+    "caFile" : "",
+    "clientCertFile" : "",
+    "database" : "",
+    "environment" : "local",
+    "filePath" : "~\/Desktop\/shop.sqlite",
+    "group" : "",
+    "host" : "127.0.0.1",
+    "id" : "0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",
+    "kind" : "sqlite",
+    "modified" : "1970-01-01T00:00:00Z",
+    "name" : "",
+    "options" : {
+      "authSource" : "admin"
+    },
+    "port" : 0,
+    "safeMode" : "readOnly",
+    "sshEnabled" : false,
+    "sshHost" : "",
+    "sshKeyPath" : "",
+    "sshPort" : 22,
+    "sshUsePassword" : false,
+    "sshUser" : "",
+    "tls" : "off",
+    "user" : ""
+  }
+]
