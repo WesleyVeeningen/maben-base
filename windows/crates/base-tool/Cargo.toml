@@ -1,0 +1,10 @@
+[package]
+name = "base-tool"
+description = "Runs SQL through Maben Base's drivers from the command line."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base-core.workspace = true

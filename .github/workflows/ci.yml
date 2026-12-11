@@ -42,3 +42,54 @@ jobs:
         run: |
           VERSION=$(plutil -extract CFBundleShortVersionString raw Info.plist)
           grep -q "^## $VERSION " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $VERSION"; exit 1; }
+
+  # The Windows version (windows/, Rust). Not a required check while it's being built.
+  build-and-test-windows:
+    name: Build and test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Rust toolchain
+        run: rustup show
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Build (debug)
+        run: cargo build
+      - name: Build (release)
+        run: cargo build --release
+      - name: Tests
+        run: cargo test
+      - name: The app and the tool start
+        shell: bash
+        run: |
+          target/release/base-app.exe --version | grep -q "^Maben Base "
+          target/release/base-tool.exe --version | grep -q "^base-tool "
+      - name: Collect the download
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/base-app.exe "dist/Maben Base.exe"
+          cp target/release/base-tool.exe dist/base-tool.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: maben-base-windows
+          path: windows/dist/
+
+  # The Rust core is developed on a Mac, so its tests run there too.
+  rust-core-macos:
+    name: Rust core (macOS)
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tests
+        run: cargo test -p base-core

@@ -1,0 +1,15 @@
+[package]
+name = "base-app"
+description = "Maben Base, the app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "base-app"
+path = "src/main.rs"
+
+[dependencies]
+base-core.workspace = true
+eframe = "0.38"
