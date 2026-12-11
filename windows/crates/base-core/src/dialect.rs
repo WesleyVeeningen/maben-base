@@ -381,13 +381,96 @@ impl Dialect {
     /// The statements that write a set of staged changes, in order: deletes, updates, inserts.
     pub fn statements(
         &self,
-        _changes: &ChangeSet,
-        _table: &TableRef,
-        _columns: &[ResultColumn],
-        _primary_key: &[String],
+        changes: &ChangeSet,
+        table: &TableRef,
+        columns: &[ResultColumn],
+        primary_key: &[String],
     ) -> DbResult<Vec<String>> {
-        // Translated from Dialect.swift in wave 1 (Core-B).
-        Err(DatabaseError::new("Saving edits isn't built yet."))
+        let family = self.family();
+        if matches!(family, Family::Mongo | Family::Redis) {
+            // MongoText.statements / RedisText.statements arrive in wave 2, thread "Documents and keys", which
+            // replaces this arm.
+            return Err(DatabaseError::new(format!(
+                "Saving edits to {} isn't in the Windows version yet.",
+                self.kind.short_title()
+            )));
+        }
+        let pk_indexes: Vec<usize> =
+            primary_key.iter().filter_map(|key| columns.iter().position(|c| &c.name == key)).collect();
+        let needs_key = !changes.updates.is_empty() || !changes.deletes.is_empty();
+        if needs_key && (primary_key.is_empty() || pk_indexes.len() != primary_key.len()) {
+            return Err(DatabaseError::new(
+                "This table has no primary key in the result, so rows can't be changed safely.",
+            ));
+        }
+        // Swift trusts these indexes; here a row or edit that doesn't fit the result is refused instead.
+        let column = |i: usize| {
+            columns.get(i).ok_or_else(|| DatabaseError::new("An edit points at a column that isn't in the result."))
+        };
+        let value =
+            |c: &ResultColumn, v: &Option<String>| self.literal_typed(v.as_deref(), c.is_binary, Some(&c.type_name));
+        let where_key = |original: &[Option<String>]| -> DbResult<String> {
+            let mut parts = Vec::with_capacity(pk_indexes.len());
+            for &i in &pk_indexes {
+                let c = &columns[i];
+                let col = self.quote(&c.name);
+                let Some(v) = original.get(i) else {
+                    return Err(DatabaseError::new("A changed row is missing its key, so nothing was saved."));
+                };
+                parts.push(match v {
+                    None => format!("{col} IS NULL"),
+                    Some(_) => format!("{col} = {}", value(c, v)),
+                });
+            }
+            Ok(parts.join(" AND "))
+        };
+        let t = self.qualified(table);
+        let mut sql = Vec::new();
+        for row in &changes.deletes {
+            let Some(original) = changes.originals.get(row) else { continue };
+            let key = where_key(original)?;
+            // ClickHouse changes rows through mutations; mutations_sync waits for them.
+            sql.push(if family == Family::Clickhouse {
+                format!("ALTER TABLE {t} DELETE WHERE {key} SETTINGS mutations_sync = 2")
+            } else {
+                format!("DELETE FROM {t} WHERE {key}")
+            });
+        }
+        for (row, edits) in &changes.updates {
+            if changes.deletes.contains(row) || edits.is_empty() {
+                continue;
+            }
+            let Some(original) = changes.originals.get(row) else { continue };
+            let mut sets = Vec::with_capacity(edits.len());
+            for (&i, v) in edits {
+                let c = column(i)?;
+                sets.push(format!("{} = {}", self.quote(&c.name), value(c, v)));
+            }
+            let (sets, key) = (sets.join(", "), where_key(original)?);
+            sql.push(if family == Family::Clickhouse {
+                format!("ALTER TABLE {t} UPDATE {sets} WHERE {key} SETTINGS mutations_sync = 2")
+            } else {
+                format!("UPDATE {t} SET {sets} WHERE {key}")
+            });
+        }
+        for insert in &changes.inserts {
+            if insert.values.is_empty() {
+                sql.push(if self.kind == DatabaseKind::Mysql {
+                    format!("INSERT INTO {t} () VALUES ()")
+                } else {
+                    format!("INSERT INTO {t} DEFAULT VALUES")
+                });
+            } else {
+                let (mut cols, mut vals) = (Vec::new(), Vec::new());
+                for (&i, v) in &insert.values {
+                    let c = column(i)?;
+                    cols.push(self.quote(&c.name));
+                    vals.push(value(c, v));
+                }
+                sql.push(format!("INSERT INTO {t} ({}) VALUES ({})", cols.join(", "), vals.join(", ")));
+            }
+        }
+        Ok(sql)
     }
 }
 

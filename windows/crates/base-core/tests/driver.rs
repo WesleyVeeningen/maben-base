@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base_core::{
     run_as_unit, Canceller, ChangeSet, ColumnInfo, DatabaseKind, DbObject, DbResult, Dialect, Driver, ForeignKeyInfo,
-    IndexInfo, QueryResult, TableRef,
+    IndexInfo, QueryResult, ResultColumn, TableRef,
 };
 
 struct FakeDriver {
@@ -151,11 +151,11 @@ fn change_set_forgets_an_edit_back_to_the_original() {
 }
 
 #[test]
-fn saving_edits_needs_the_dialect() {
-    // Until the SQL for edits is built (wave 1, Core-B), saving says so instead of doing anything.
+fn apply_writes_the_edits() {
+    // `apply` builds the dialect's statements and runs them as one checked unit.
     let mut d = FakeDriver::new(DatabaseKind::Postgres);
     let mut c = ChangeSet::default();
     c.delete(0, &[Some("1".into())]);
-    assert!(d.apply(&c, &TableRef::new(None, "t"), &[], &["id".into()]).is_err());
-    assert!(d.ran.is_empty());
+    d.apply(&c, &TableRef::new(None, "t"), &[ResultColumn::new("id", "int4")], &["id".into()]).unwrap();
+    assert_eq!(d.ran, s(&["BEGIN", "DELETE FROM \"t\" WHERE \"id\" = '1'", "COMMIT"]));
 }

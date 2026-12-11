@@ -1,9 +1,9 @@
 //! Dialect.swift: quoting, literals, pages, filters and the SQL for staged edits. Ported from DialectTests
 //! (BaseCoreTests.swift) and LiteralTests (InjectionTests.swift).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use base_core::{DatabaseKind, Dialect, Filter, FilterOp, ResultColumn, TableRef};
+use base_core::{ChangeSet, DatabaseKind, Dialect, Filter, FilterOp, Insert, ResultColumn, TableRef};
 
 fn pg() -> Dialect {
     Dialect::new(DatabaseKind::Postgres)
@@ -266,4 +266,121 @@ fn rows_as_insert_statements() {
             "INSERT INTO \"t\" (\"id\", \"data\") VALUES (NULL, NULL);"
         ]
     );
+}
+
+// MARK: Staged edits
+
+fn row(values: &[&str]) -> Vec<Option<String>> {
+    values.iter().map(|v| Some(v.to_string())).collect()
+}
+
+fn keys(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+#[test]
+fn change_set_statements() {
+    let columns = [ResultColumn::new("id", "int4"), ResultColumn::new("name", "text")];
+    let mut changes = ChangeSet::default();
+    changes.set(0, 1, Some("Ann".into()), &row(&["1", "Anne"]));
+    changes.set(1, 1, None, &row(&["2", "Bob"]));
+    changes.delete(2, &row(&["3", "Cy"]));
+    changes.inserts.push(Insert::new(BTreeMap::from([(1, Some("Dee".to_string()))])));
+    changes.inserts.push(Insert::new(BTreeMap::new()));
+    let sql =
+        pg().statements(&changes, &TableRef::new(Some("public".into()), "people"), &columns, &keys(&["id"])).unwrap();
+    assert_eq!(
+        sql,
+        [
+            "DELETE FROM \"public\".\"people\" WHERE \"id\" = '3'",
+            "UPDATE \"public\".\"people\" SET \"name\" = 'Ann' WHERE \"id\" = '1'",
+            "UPDATE \"public\".\"people\" SET \"name\" = NULL WHERE \"id\" = '2'",
+            "INSERT INTO \"public\".\"people\" (\"name\") VALUES ('Dee')",
+            "INSERT INTO \"public\".\"people\" DEFAULT VALUES",
+        ]
+    );
+}
+
+#[test]
+fn editing_back_to_original_clears_the_change() {
+    let mut changes = ChangeSet::default();
+    changes.set(0, 1, Some("x".into()), &row(&["1", "a"]));
+    changes.set(0, 1, Some("a".into()), &row(&["1", "a"]));
+    assert!(changes.is_empty());
+}
+
+#[test]
+fn refuses_updates_without_primary_key() {
+    let mut changes = ChangeSet::default();
+    changes.set(0, 0, Some("x".into()), &row(&["a"]));
+    assert!(pg().statements(&changes, &t("t"), &[ResultColumn::new("a", "text")], &[]).is_err());
+    // A key column that isn't in the result is as good as none.
+    assert!(pg().statements(&changes, &t("t"), &[ResultColumn::new("a", "text")], &keys(&["id"])).is_err());
+}
+
+#[test]
+fn a_short_original_row_is_refused() {
+    // A row narrower than the result can't say what its key was: no "IS NULL" guess, no panic.
+    let columns = [ResultColumn::new("id", "int4"), ResultColumn::new("name", "text")];
+    let mut changes = ChangeSet::default();
+    changes.delete(0, &row(&["1"]));
+    assert!(pg().statements(&changes, &t("t"), &columns, &keys(&["name"])).is_err());
+    // An edit or insert of a column the result doesn't have is refused too.
+    let mut changes = ChangeSet::default();
+    changes.set(0, 5, Some("x".into()), &row(&["1", "a"]));
+    assert!(pg().statements(&changes, &t("t"), &columns, &keys(&["id"])).is_err());
+    let mut changes = ChangeSet::default();
+    changes.inserts.push(Insert::new(BTreeMap::from([(2, Some("x".to_string()))])));
+    assert!(pg().statements(&changes, &t("t"), &columns, &[]).is_err());
+}
+
+#[test]
+fn click_house_edits_are_mutations() {
+    let columns = [ResultColumn::new("id", "UInt64"), ResultColumn::new("name", "String")];
+    let mut changes = ChangeSet::default();
+    changes.delete(0, &row(&["1", "a"]));
+    changes.set(1, 1, Some("x".into()), &row(&["2", "b"]));
+    assert_eq!(
+        d(DatabaseKind::Clickhouse).statements(&changes, &t("t"), &columns, &keys(&["id"])).unwrap(),
+        [
+            "ALTER TABLE `t` DELETE WHERE `id` = '1' SETTINGS mutations_sync = 2",
+            "ALTER TABLE `t` UPDATE `name` = 'x' WHERE `id` = '2' SETTINGS mutations_sync = 2",
+        ]
+    );
+}
+
+#[test]
+fn a_deleted_row_isnt_also_updated() {
+    let columns = [ResultColumn::new("id", "int4"), ResultColumn::new("name", "text")];
+    let mut changes = ChangeSet::default();
+    changes.set(0, 1, Some("x".into()), &row(&["1", "a"]));
+    changes.delete(0, &row(&["1", "a"]));
+    assert_eq!(
+        pg().statements(&changes, &t("t"), &columns, &keys(&["id"])).unwrap(),
+        ["DELETE FROM \"t\" WHERE \"id\" = '1'"]
+    );
+    // A NULL key is found with IS NULL.
+    let mut changes = ChangeSet::default();
+    changes.delete(0, &[None, Some("a".into())]);
+    assert_eq!(
+        pg().statements(&changes, &t("t"), &columns, &keys(&["id"])).unwrap(),
+        ["DELETE FROM \"t\" WHERE \"id\" IS NULL"]
+    );
+}
+
+#[test]
+fn my_sql_inserts_an_empty_row_with_empty_lists() {
+    let mut changes = ChangeSet::default();
+    changes.inserts.push(Insert::new(BTreeMap::new()));
+    assert_eq!(my().statements(&changes, &t("t"), &[], &[]).unwrap(), ["INSERT INTO `t` () VALUES ()"]);
+}
+
+#[test]
+fn documents_and_keys_are_not_built_yet() {
+    let mut changes = ChangeSet::default();
+    changes.inserts.push(Insert::new(BTreeMap::new()));
+    for kind in [DatabaseKind::Mongodb, DatabaseKind::Redis] {
+        let err = d(kind).statements(&changes, &t("t"), &[], &[]).unwrap_err();
+        assert!(err.message.contains("isn't in the Windows version yet"), "{}", err.message);
+    }
 }
