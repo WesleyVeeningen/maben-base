@@ -236,6 +236,21 @@ impl Socket {
         Ok(self.buffer[self.start - 1])
     }
 
+    /// Whatever has arrived, at least one byte and at most `buf.len()`: for TLS records that travel on this
+    /// socket's plain bytes (`FramedTls`).
+    pub(crate) fn read_some(&mut self, buf: &mut [u8]) -> DbResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.start == self.end {
+            self.fill()?;
+        }
+        let n = buf.len().min(self.end - self.start);
+        buf[..n].copy_from_slice(&self.buffer[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+
     /// Exactly `count` bytes.
     pub fn read(&mut self, count: usize) -> DbResult<Vec<u8>> {
         // The count comes from the server: an absurd one is a broken reply, not a reason to crash.

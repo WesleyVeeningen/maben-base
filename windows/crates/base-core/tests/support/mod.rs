@@ -368,3 +368,97 @@ pub fn old_tls_server(alert: bool) -> FakeServer {
         c.read_available(Duration::from_millis(500));
     })
 }
+
+/// A server that carries the TLS handshake inside its own messages (2-byte length, then the bytes), as SQL Server
+/// carries it inside PRELOGIN packets; after the handshake TLS records go straight on the wire. Each line that
+/// arrives through TLS is collected and answered with `echo:<line>`. After a line `login`, it drops TLS as
+/// SQL Server does with "login only" encryption: it answers `plain ok` in plain text and collects plain text.
+pub fn framed_tls_server(pki: Pki) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    framed_tls_server_speaking(pki, &[&rustls::version::TLS13, &rustls::version::TLS12])
+}
+
+/// The same, limited to some TLS versions (SQL Server 2016 to 2019 speak TLS 1.2).
+pub fn framed_tls_server_speaking(
+    pki: Pki,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    #[allow(deprecated)] // the same provider as the app's, see net::tls::provider
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.key.clone()));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(pki.chain.clone(), key)
+        .unwrap();
+    config.send_tls13_tickets = 0;
+    let config = Arc::new(config);
+    let output: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = output.clone();
+    thread::spawn(move || {
+        let Some(mut stream) = accept(&listener, Duration::from_secs(10)) else { return };
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut conn = ServerConnection::new(config).unwrap();
+        loop {
+            // The last flight (TLS 1.2's ChangeCipherSpec and Finished) still goes inside a message.
+            if conn.wants_write() {
+                let mut flight = Vec::new();
+                while conn.wants_write() {
+                    conn.write_tls(&mut flight).unwrap();
+                }
+                let mut message = (flight.len() as u16).to_be_bytes().to_vec();
+                message.extend_from_slice(&flight);
+                stream.write_all(&message).unwrap();
+            }
+            if !conn.is_handshaking() {
+                break;
+            }
+            let mut length = [0u8; 2];
+            if stream.read_exact(&mut length).is_err() {
+                return;
+            }
+            let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
+            if stream.read_exact(&mut payload).is_err() {
+                return;
+            }
+            let mut slice = &payload[..];
+            while !slice.is_empty() {
+                conn.read_tls(&mut slice).unwrap();
+                if conn.process_new_packets().is_err() {
+                    return;
+                }
+            }
+        }
+        let mut tls = StreamOwned::new(conn, stream);
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            if tls.read(&mut byte).unwrap_or(0) == 0 {
+                return;
+            }
+            line.push(byte[0]);
+            if byte[0] != b'\n' {
+                continue;
+            }
+            seen.lock().unwrap().extend_from_slice(&line);
+            if line == b"login\n" {
+                break;
+            }
+            let _ = tls.write_all(&[b"echo:", &line[..]].concat());
+            let _ = tls.flush();
+            line.clear();
+        }
+        let mut stream = tls.sock;
+        let _ = stream.write_all(b"plain ok\n");
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            seen.lock().unwrap().extend_from_slice(&chunk[..n]);
+        }
+    });
+    (port, output)
+}

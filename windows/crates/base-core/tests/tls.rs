@@ -245,3 +245,83 @@ fn alpn_is_offered_when_asked() {
     assert!(server.arrives("prelogin", 3.0));
     assert_eq!(server.alpn(), Some(b"tds/8.0".to_vec()));
 }
+
+// MARK: TLS over a framed stream (TDS 7)
+
+use base_core::net::{ByteStream, FramedTls, Framing};
+
+/// The test server's framing: a 2-byte length, then the handshake bytes.
+struct LengthFraming;
+
+impl Framing for LengthFraming {
+    fn send(&mut self, socket: &mut Socket, flight: &[u8]) -> DbResult<()> {
+        let mut message = (flight.len() as u16).to_be_bytes().to_vec();
+        message.extend_from_slice(flight);
+        socket.write(&message)
+    }
+
+    fn receive(&mut self, socket: &mut Socket) -> DbResult<Vec<u8>> {
+        let length = socket.read(2)?;
+        socket.read(u16::from_be_bytes([length[0], length[1]]) as usize)
+    }
+}
+
+fn collected(output: &std::sync::Mutex<Vec<u8>>, text: &str, seconds: u64) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    while std::time::Instant::now() < deadline {
+        if String::from_utf8_lossy(&output.lock().unwrap()).contains(text) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn tls_over_a_framed_stream_wraps_only_the_handshake() {
+    for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+        framed_echo(version);
+    }
+}
+
+fn framed_echo(version: &'static rustls::SupportedProtocolVersion) {
+    let pki = Pki::ca_and_leaf("localhost");
+    let (port, output) = support::framed_tls_server_speaking(pki.clone(), &[version]);
+    let socket = Socket::connect("127.0.0.1", port as i64).unwrap();
+    let mut stream =
+        FramedTls::start(socket, "127.0.0.1", &own_ca(&pki, Some("localhost")), &mut LengthFraming).unwrap();
+    assert!(stream.is_encrypted() && stream.peer_verified());
+    stream.write(b"hello\n").unwrap();
+    assert_eq!(stream.read(11).unwrap(), b"echo:hello\n");
+    stream.write(b"again\n").unwrap();
+    assert_eq!(stream.read_byte().unwrap(), b'e');
+    assert_eq!(stream.read(10).unwrap(), b"cho:again\n");
+    assert!(collected(&output, "hello\nagain\n", 3));
+}
+
+#[test]
+fn a_framed_handshake_checks_the_certificate_first() {
+    let (port, output) = support::framed_tls_server(Pki::ca_and_leaf("localhost"));
+    let socket = Socket::connect("127.0.0.1", port as i64).unwrap();
+    let result = FramedTls::start(socket, "127.0.0.1", &TlsOptions::new(Tls::Verify), &mut LengthFraming)
+        .and_then(|mut s| s.write(format!("login {SECRET}\n").as_bytes()));
+    assert!(message(&result).contains("certificate isn't trusted"), "{}", message(&result));
+    assert!(!collected(&output, SECRET, 1));
+}
+
+#[test]
+fn end_tls_goes_back_to_plain_text() {
+    let (port, output) = support::framed_tls_server(Pki::ca_and_leaf("localhost"));
+    let socket = Socket::connect("127.0.0.1", port as i64).unwrap();
+    let mut stream = FramedTls::start(socket, "localhost", &TlsOptions::new(Tls::Require), &mut LengthFraming).unwrap();
+    assert!(!stream.peer_verified());
+    // SQL Server's "login only" encryption: the login packet goes through TLS, everything after it in plain text.
+    stream.write(b"login\n").unwrap();
+    stream.end_tls();
+    assert!(!stream.is_encrypted());
+    assert_eq!(stream.read(9).unwrap(), b"plain ok\n");
+    stream.write(b"select 1\n").unwrap();
+    assert!(collected(&output, "login\nselect 1\n", 3));
+    let mut boxed: Box<dyn ByteStream> = Box::new(stream);
+    boxed.close();
+}
