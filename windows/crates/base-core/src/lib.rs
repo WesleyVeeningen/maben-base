@@ -3,9 +3,12 @@
 
 pub mod connection;
 pub mod connector;
+pub mod crypto;
+pub mod der;
 pub mod dialect;
 pub mod driver;
 pub mod model;
+pub mod net;
 pub mod tls_options;
 
 pub use connection::{ConnectionConfig, Environment, SafeMode, Tls};
