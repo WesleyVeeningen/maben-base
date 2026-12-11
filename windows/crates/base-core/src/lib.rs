@@ -8,6 +8,7 @@ pub mod driver;
 pub mod folders;
 pub mod model;
 pub mod paths;
+pub mod portability;
 pub mod secrets;
 pub mod store;
 pub mod tls_options;
