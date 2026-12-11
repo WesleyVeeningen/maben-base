@@ -6,6 +6,7 @@ pub mod connector;
 pub mod dialect;
 pub mod driver;
 pub mod model;
+pub mod paths;
 pub mod tls_options;
 
 pub use connection::{ConnectionConfig, Environment, SafeMode, Tls};
