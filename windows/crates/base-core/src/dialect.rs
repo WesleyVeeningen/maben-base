@@ -183,10 +183,14 @@ impl Dialect {
         }
     }
 
-    /// "0xABCD" or "\xabcd" → "ABCD", if the text is hex.
+    /// "0xABCD" or "\xabcd" → "ABCD", if the text is hex. Like Swift's `isHexDigit`, fullwidth digits count too.
     pub fn hex_digits(value: &str) -> Option<String> {
         let digits = ["0x", "\\x", "0X"].iter().find_map(|p| value.strip_prefix(p))?;
-        (digits.len() % 2 == 0 && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digits.to_string())
+        let is_hex = |c: char| {
+            c.is_ascii_hexdigit()
+                || matches!(c, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF26}' | '\u{FF41}'..='\u{FF46}')
+        };
+        (digits.chars().count() % 2 == 0 && digits.chars().all(is_hex)).then(|| digits.to_string())
     }
 
     // MARK: Browsing
@@ -493,24 +497,42 @@ pub(crate) fn trim_spaces(s: &str) -> &str {
     })
 }
 
-/// Whether Swift's `Double(String)` reads the text: decimal (with exponent, inf, nan) or hex (0x1.8p3), no spaces.
+/// Whether Swift's `Double(String)` reads the text: the whole text, no spaces, as decimal (`-1.5e3`, `.5`, `5.`),
+/// hex with a lower-case `0x` (`0x1.8p1`), `inf`/`infinity`, or `nan`/`snan` with an optional `(payload)`.
 pub(crate) fn parses_as_double(s: &str) -> bool {
-    if s.parse::<f64>().is_ok() {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let lower = s.to_ascii_lowercase();
+    if lower == "inf" || lower == "infinity" {
         return true;
     }
-    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) else { return false };
-    let (mantissa, exponent) = match hex.find(['p', 'P']) {
-        Some(i) => (&hex[..i], Some(&hex[i + 1..])),
-        None => (hex, None),
+    let nan = ["nan", "snan"].iter().find(|p| lower.starts_with(*p));
+    if let Some(rest) = nan.map(|p| &s[p.len()..]) {
+        let payload = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
+        // The payload is a C integer: empty, 0x and hex digits, 0 and octal digits, or decimal.
+        let integer = |p: &str| match p.strip_prefix("0x") {
+            Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None if p.starts_with('0') => p.bytes().all(|b| (b'0'..=b'7').contains(&b)),
+            None => p.bytes().all(|b| b.is_ascii_digit()),
+        };
+        return rest.is_empty() || payload.is_some_and(integer);
+    }
+    let (digits, exponent_mark, is_digit): (&str, [char; 2], fn(&u8) -> bool) = match s.strip_prefix("0x") {
+        Some(hex) => (hex, ['p', 'P'], u8::is_ascii_hexdigit),
+        None => (s, ['e', 'E'], u8::is_ascii_digit),
+    };
+    let (mantissa, exponent) = match digits.find(exponent_mark) {
+        Some(i) => (&digits[..i], Some(&digits[i + 1..])),
+        None => (digits, None),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let hex_digits = |p: &str| p.bytes().all(|b| b.is_ascii_hexdigit());
     let exponent_ok = exponent.is_none_or(|e| {
         let e = e.strip_prefix(['+', '-']).unwrap_or(e);
         !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
     });
-    !(whole.is_empty() && fraction.is_empty()) && hex_digits(whole) && hex_digits(fraction) && exponent_ok
+    !(whole.is_empty() && fraction.is_empty())
+        && whole.as_bytes().iter().all(is_digit)
+        && fraction.as_bytes().iter().all(is_digit)
+        && exponent_ok
 }
 
 /// What Foundation's `UUID(uuidString:)` reads: 8-4-4-4-12 hex digits.

@@ -40,8 +40,11 @@ the fixture.
 - **`Double(String)`**: Rust `f64` parsing plus Swift's hex-float form (`0x1p3`), in `parses_as_double`.
 - **`Character` vs `char`:** `SQLText::words` walks chars, not grapheme clusters. It differs from Swift only on text
   with combining marks, and there it reads the way the server does (a quote followed by a combining mark is a quote).
-- **Hex detection** takes ASCII hex digits only (Swift's `isHexDigit` also takes fullwidth digits, which made a
-  literal no server reads).
+- **Hex detection** follows Swift's `isHexDigit`, fullwidth digits included (first ruled ASCII-only; reversed when
+  the parity fixture showed the difference: Swift's output there is refused by the server, so matching it is safe).
+- **`Double(String)`** is matched to Swift 6.4 exactly, as probed: lower-case `0x` only, `p`/`P` exponent,
+  `inf`/`infinity`, `nan`/`snan` with a C-integer payload. The probes are in the parity fixture.
+- **`SQLText.stripComments`** is not translated: nothing in Swift calls it.
 - **`is_control`** (from `ConnectionConfig.isControl`, Core-A's file) is a private copy in `dialect.rs` until the
   merge; Core-A's can replace it.
 - **No panics on bad input:** an edit or original row that points past the columns gives a `DatabaseError` (Swift

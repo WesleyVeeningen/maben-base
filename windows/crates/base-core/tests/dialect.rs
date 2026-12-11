@@ -145,7 +145,7 @@ fn binary_literals_for_each_family() {
     assert_eq!(Dialect::hex_digits("0xabc"), None, "odd length");
     assert_eq!(Dialect::hex_digits("abcd"), None, "no prefix");
     assert_eq!(Dialect::hex_digits("0x"), Some(String::new()));
-    assert_eq!(Dialect::hex_digits("0xＡＢ"), None, "fullwidth digits aren't hex to a server");
+    assert_eq!(Dialect::hex_digits("0xＡＢ"), Some("ＡＢ".to_string()), "Swift's isHexDigit takes fullwidth digits");
 }
 
 // MARK: Pages, counts and filters
