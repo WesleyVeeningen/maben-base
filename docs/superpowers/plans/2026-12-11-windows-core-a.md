@@ -65,7 +65,7 @@ top of `open`); create `src/paths.rs`; test `tests/connection_urls.rs`.
   and on `ConnectionConfig`: `path(PathField) -> &str` (this computer's value), `set_path(PathField, String)`,
   `machine_paths() -> &MachinePaths`, `set_machine_paths(MachinePaths)` (keeps only values that differ from the shared ones).
 
-- [ ] Write the failing tests: `parses_urls`, `near_and_far_hosts`, `new_connections_verify_servers_out_on_the_internet`,
+- [x] Write the failing tests: `parses_urls`, `near_and_far_hosts`, `new_connections_verify_servers_out_on_the_internet`,
   `a_saved_connection_keeps_its_mode`, `urls_that_mean_tls_mean_a_checked_certificate`,
   `a_url_that_says_nothing_about_tls_follows_the_host`, `prefer_only_goes_on_plain_nearby`,
   `a_readable_password_only_goes_out_encrypted_nearby_or_with_tls_off`, `every_mode_says_what_it_does`,
@@ -73,9 +73,9 @@ top of `open`); create `src/paths.rs`; test `tests/connection_urls.rs`.
   `control_characters_are_refused_in_every_field` (incl. `connector::open` → "characters that can't be used"),
   Review Focus 4 and 5, and `a_path_set_here_is_used_here_and_not_written` (serde output keeps the shared path,
   `path()` gives this computer's).
-- [ ] `cargo test -p base-core --test connection_urls` → fails to compile.
-- [ ] Implement. Mongo host lists are cut out of the authority before parsing (only there, not in the path).
-- [ ] Tests pass; the full check list; commit `Connection URLs, near and far hosts and the field checks`.
+- [x] `cargo test -p base-core --test connection_urls` → fails to compile.
+- [x] Implement. Mongo host lists are cut out of the authority before parsing (only there, not in the path).
+- [x] Tests pass; the full check list; commit `Connection URLs, near and far hosts and the field checks`.
 
 ### Task 2: Folders and the connection tree (`folders.rs`, `connection.rs`)
 
@@ -90,11 +90,11 @@ ignored first, lower case before capitals on a tie); `FolderPath::{MAX_DEPTH = 6
 `set(Scope, FolderList)`, `is_empty`, serde as a sorted array of `{scope, list}`;
 `ConnectionTree::{rows(&[ConnectionConfig], filter, &BTreeSet<String>), groups}`, `Row<&ConnectionConfig>::id()`.
 
-- [ ] Failing tests in `tests/folders.rs`: `a_group_with_slashes_is_a_group_inside_a_group`,
+- [x] Failing tests in `tests/folders.rs`: `a_group_with_slashes_is_a_group_inside_a_group`,
   `the_connection_list_is_a_tree_of_groups`, `moving_a_group_takes_what_is_inside_along`,
   `tables_are_shown_in_the_folders_you_made`, `renaming_and_removing_a_folder_keeps_every_table`,
   `names_sort_the_way_explorer_does` (`["a9b","a10b","alpha","beta 2","Beta 10","Éclair","x","X","Zeta"]`, measured from Swift).
-- [ ] Implement; check list; commit `Folders and the connection tree`.
+- [x] Implement; check list; commit `Folders and the connection tree`.
 
 ### Task 3: Secrets (`secrets.rs`)
 
@@ -107,10 +107,10 @@ machine); `MacKeychainVault` (`cfg(all(target_os = "macos", feature = "mac-keych
 `Lookup { None, Found(String), Elsewhere }`; `SecretSlot { Password, Ssh, Certificate }` with `ALL`, `suffix()`;
 `ConnectionConfig::{secret_account(slot), secret_binding(slot)}` (binding uses this computer's paths).
 
-- [ ] Failing tests in `tests/secrets.rs`: `a_password_is_only_handed_back_for_the_server_it_was_saved_for`,
+- [x] Failing tests in `tests/secrets.rs`: `a_password_is_only_handed_back_for_the_server_it_was_saved_for`,
   `each_secret_is_tied_to_its_own_destination`, `saving_again_moves_the_password_to_the_new_server`,
   `the_move_never_reties_a_password_that_already_has_a_fingerprint`, `the_binding_follows_this_computers_file`.
-- [ ] Implement; `cargo xwin build` proves `CredentialVault`; `cargo clippy --features mac-keychain` too; commit
+- [x] Implement; `cargo xwin build` proves `CredentialVault`; `cargo clippy --features mac-keychain` too; commit
   `Secrets: Credential Manager, tied to where each one goes`.
 
 ### Task 4: Store and paths.json (`store.rs`, `paths.rs`)
@@ -123,24 +123,24 @@ machine); `MacKeychainVault` (`cfg(all(target_os = "macos", feature = "mac-keych
 `folders(id) -> ObjectFolders`, `save_folders`, `Snippet`, `snippets() -> Option<Vec<Snippet>>`, `save_snippets`, `forget(id)`.
 Files are written whole and atomically (temp file, rename), pretty JSON with sorted keys.
 
-- [ ] Failing tests in `tests/store.rs`: `store_round_trips_connections`, `the_tool_path_stays_in_this_macs_own_file`,
+- [x] Failing tests in `tests/store.rs`: `store_round_trips_connections`, `the_tool_path_stays_in_this_macs_own_file`,
   `saved_connections_lose_control_characters_on_the_way_in`, `folders_are_kept_per_connection_database_schema_and_kind`,
   `passwords_from_an_older_version_keep_working_for_unchanged_connections`, `forgetting_a_connection_removes_its_secrets`,
   `the_store_keeps_fields_a_newer_mac_wrote`, `a_path_set_here_stays_on_this_computer`,
   `history_is_kept_to_the_last_thousand`, `the_data_folder_is_appdata_unless_a_debug_build_is_told_otherwise`.
-- [ ] Implement; check list; commit `Store: connections, history, folders and this computer's paths`.
+- [x] Implement; check list; commit `Store: connections, history, folders and this computer's paths`.
 
 ### Task 5: Portability (`portability.rs`)
 
 **Interfaces — Produces:** `SecretBox::{seal(&[u8], passphrase) -> DbResult<Sealed>, open(&Sealed, passphrase) -> DbResult<Vec<u8>>}`,
 `Sealed { salt: Vec<u8>, box_: Vec<u8> }` (JSON `salt`, `box`, base64); `ConnectionMerge::merge(local, remote, deleted: &HashMap<Uuid, DateTime<Utc>>) -> Vec<ConnectionConfig>`.
 
-- [ ] Fixture `tests/fixtures/mac-secret-box.json`: sealed by the Swift `SecretBox` code (run with `swift`), passphrase
+- [x] Fixture `tests/fixtures/mac-secret-box.json`: sealed by the Swift `SecretBox` code (run with `swift`), passphrase
   `correct horse`, plaintext `pässwörds`.
-- [ ] Failing tests in `tests/portability.rs`: `secret_box`, `secret_box_opens_what_the_mac_sealed`,
+- [x] Failing tests in `tests/portability.rs`: `secret_box`, `secret_box_opens_what_the_mac_sealed`,
   `merge_keeps_newest_and_honours_deletes`, `sync_keeps_this_macs_tool_path`,
   `sync_leaves_out_a_connection_with_control_characters`, `sync_keeps_this_computers_paths`.
-- [ ] Implement; check list; commit `Sealed exports and merging two connection lists`.
+- [x] Implement; check list; commit `Sealed exports and merging two connection lists`.
 
 ### Task 6: Export, ZIP, dump comments and backup tools (`export.rs`, `formats.rs`)
 
@@ -150,20 +150,20 @@ Files are written whole and atomically (temp file, rename), pretty JSON with sor
 `Dump::sql` needs `Dialect::qualified` and `Dialect::insert_statements` (Core-B) and its tests need the SQLite driver
 (wave 2): it is left to the merge, see the hand-off notes.
 
-- [ ] Failing tests: `tests/export.rs`: `csv`, `csv_formula_protection_is_a_choice_and_leaves_numbers_alone`,
+- [x] Failing tests: `tests/export.rs`: `csv`, `csv_formula_protection_is_a_choice_and_leaves_numbers_alone`,
   `table_names_become_file_names_that_stay_in_the_folder`, `windows_device_names_dont_become_file_names`, `excel_file_opens`
   (unzipped with the `zip` crate, XML checked with `roxmltree`), `markdown`, `json_and_tsv`. `tests/formats.rs`:
   `backup_tools_get_the_database_as_a_name_only`, `dump_comments_stay_comments`,
   `backup_tool_looks_in_windows_install_folders` (fake `PostgreSQL\9.6`, `\16`, `\17` → 17, 16, 9.6, after PATH).
-- [ ] Implement; check list; commit `Export formats, the ZIP writer and the backup tools`.
+- [x] Implement; check list; commit `Export formats, the ZIP writer and the backup tools`.
 
 ### Task 7: Release feed (`release_feed.rs`)
 
 **Interfaces — Produces:** `ReleaseFeed::{REPOSITORY, URL, ASSET_NAME = "Maben-Base-Windows.zip", RELEASES_PAGE, parse(&[u8]) -> Option<Release>, is_on_github(&str) -> bool, notes_text(&str) -> Vec<NoteRun>, is_newer}`,
 `Release { version, notes, zip, page }`, `NoteRun { text, link: Option<String>, bold, italic, code }`.
 
-- [ ] Failing tests in `tests/release_feed.rs`: `parses_a_published_release`,
+- [x] Failing tests in `tests/release_feed.rs`: `parses_a_published_release`,
   `ignores_drafts_prereleases_and_releases_without_the_zip`, `version_order`,
   `only_downloads_this_repositorys_release_from_github`, `only_opens_a_release_page_on_github`,
   `release_notes_only_link_over_https`.
-- [ ] Implement; check list; commit `Reading the release feed`.
+- [x] Implement; check list; commit `Reading the release feed`.

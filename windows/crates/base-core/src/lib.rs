@@ -11,6 +11,7 @@ pub mod formats;
 pub mod model;
 pub mod paths;
 pub mod portability;
+pub mod release_feed;
 pub mod secrets;
 pub mod store;
 pub mod tls_options;
