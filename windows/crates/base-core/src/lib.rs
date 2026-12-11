@@ -5,6 +5,7 @@ pub mod connection;
 pub mod connector;
 pub mod dialect;
 pub mod driver;
+pub mod folders;
 pub mod model;
 pub mod paths;
 pub mod tls_options;
