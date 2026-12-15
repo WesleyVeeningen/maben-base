@@ -6,9 +6,17 @@ pub mod connector;
 pub mod design;
 pub mod dialect;
 pub mod driver;
+pub mod export;
+pub mod folders;
+pub mod formats;
 pub mod model;
+pub mod paths;
+pub mod portability;
+pub mod release_feed;
+pub mod secrets;
 pub mod sql_text;
 pub mod sql_tools;
+pub mod store;
 pub mod tls_options;
 
 pub use connection::{ConnectionConfig, Environment, SafeMode, Tls};

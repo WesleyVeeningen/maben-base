@@ -26,6 +26,11 @@ pub fn open(
     database: Option<&str>,
 ) -> DbResult<Box<dyn Driver>> {
     let _ = (secrets, host, port, database);
+    if !config.is_well_formed() {
+        return Err(DatabaseError::new("This connection's settings have characters that can't be used.").with_detail(
+            "A field holds a line break or another control character. Type the settings again in the connection's editor.",
+        ));
+    }
     match config.kind {
         DatabaseKind::Sqlite => not_yet(config.kind),
         DatabaseKind::Postgres => not_yet(config.kind),
