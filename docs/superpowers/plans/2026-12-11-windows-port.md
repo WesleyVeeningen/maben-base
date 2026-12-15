@@ -267,6 +267,13 @@ them; each thread runs them against the Docker commands in `CONTRIBUTING.md` and
 | **Tools and SSH** | `ToolEngines.swift`, `SSHTunnel.swift` | `tool_process.rs` (`CREATE_NO_WINDOW`), `duckdb.rs`, `oracle.rs`, `tool_finder.rs` (Windows folders), `ssh_tunnel.rs` (Windows OpenSSH, `SSH_ASKPASS_REQUIRE=force`, version check ≥ 8.4) | EngineTests test_duck_db, test_oracle; the sqlplus and DuckDB InjectionTests; the three SSH SecurityTests; Review Focus 5 |
 | **App shell** | `main.swift`, `Session.swift`, `Connections.swift`, `Style.swift`, the frame of `Workspace.swift` | `base-app`: `theme.rs` (palette from `Style.swift`), `session.rs` (worker thread, channels, reconnect, canceller), `connections_window.rs`, `workspace.rs` (sidebar, tabs, split view, palette shell), `menus.rs`, `shortcuts.rs` (the table, no Ctrl+Alt), `demo.rs` (the seeded shop database), `install.rs` (offer to install in `%LOCALAPPDATA%\Programs`) | ConnectionListTests, WorkspaceFolderTests (ported against the egui state, not pixels); a headless screenshot test with `egui_kittest` for the Connections window and an empty workspace |
 
+**Testing on the owner's server (srv1972087, Linux, linked in T3).** Wave 2 and 3 threads run there. Engine threads
+start their servers with the Docker commands in `CONTRIBUTING.md` and run the `MB_TEST_*` tests for real; the merge
+note lists which ran. The app is tested headless: `egui_kittest` snapshot tests for each window, plus a screenshot
+of the running app taken inside a Docker container with Xvfb (the `t3` user has Docker but no root), attached to
+the thread's report. Every push to a `t3/**` branch on the owner's fork also runs "Build and test (Windows)" on a
+real Windows machine; a thread isn't done until that job is green.
+
 The App shell thread works against SQLite (from the SQL wire thread, or `rusqlite` directly until that lands) and
 the demo database; its tables open in a placeholder grid that wave 3 replaces.
 
