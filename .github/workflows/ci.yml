@@ -3,7 +3,9 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # t3/* are the Windows port's working branches: each push builds and tests it on a real Windows machine.
+    branches: [main, "t3/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
