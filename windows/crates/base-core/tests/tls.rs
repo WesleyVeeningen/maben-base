@@ -325,3 +325,26 @@ fn end_tls_goes_back_to_plain_text() {
     let mut boxed: Box<dyn ByteStream> = Box::new(stream);
     boxed.close();
 }
+
+#[test]
+fn tls_reads_this_computers_certificate_paths() {
+    // A synced connection carries the Mac's paths; this computer keeps its own (paths.json). Connecting uses this
+    // computer's, never the Mac's.
+    let pki = Pki::ca_and_leaf("db.example.com");
+    let here = temp_file("ca-here.pem", pki.ca_pem.as_bytes());
+    let (client_cert, _, client_key) = Pki::client();
+    let p12_here = temp_file("client-here.p12", &p12(&client_cert, &client_key, "pw"));
+    let mut config = ConnectionConfig { tls: Tls::Verify, ..Default::default() };
+    config.ca_file = "/Users/someone/ca.pem".into();
+    config.client_cert_file = "/Users/someone/client.p12".into();
+    config.set_path(base_core::paths::PathField::CaFile, here.to_string_lossy().into_owned());
+    config.set_path(base_core::paths::PathField::ClientCertFile, p12_here.to_string_lossy().into_owned());
+    let options = TlsOptions::load(&config, Some("pw")).unwrap();
+    assert_eq!(options.ca_file.as_deref(), Some(here.as_path()));
+    assert_eq!(options.client_cert.as_deref(), Some(p12_here.as_path()));
+
+    // Only set here, with nothing shared: still used.
+    let mut only_here = ConnectionConfig { tls: Tls::Verify, ..Default::default() };
+    only_here.set_path(base_core::paths::PathField::CaFile, here.to_string_lossy().into_owned());
+    assert_eq!(TlsOptions::load(&only_here, None).unwrap().ca_file.as_deref(), Some(here.as_path()));
+}

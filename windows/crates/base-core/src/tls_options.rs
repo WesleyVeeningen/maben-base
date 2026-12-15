@@ -8,6 +8,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::connection::{ConnectionConfig, Tls};
 use crate::model::{DatabaseError, DbResult};
+use crate::paths::PathField;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TlsOptions {
@@ -37,13 +38,16 @@ impl TlsOptions {
     /// The mode and files of a connection. The CA file (PEM with one or more certificates, or DER) and the client
     /// .p12 are read here, so a missing or broken file is reported before anything connects.
     pub fn load(config: &ConnectionConfig, certificate_password: Option<&str>) -> DbResult<TlsOptions> {
+        // This computer's paths (paths.json), not the shared ones a synced connection brings from another computer.
+        let ca_file = config.path(PathField::CaFile);
+        let client_cert_file = config.path(PathField::ClientCertFile);
         let mut options = TlsOptions::new(config.tls);
-        if !config.ca_file.is_empty() {
-            options.ca_file = Some(expand_tilde(&config.ca_file));
+        if !ca_file.is_empty() {
+            options.ca_file = Some(expand_tilde(ca_file));
             options.anchors()?;
         }
-        if !config.client_cert_file.is_empty() {
-            options.client_cert = Some(expand_tilde(&config.client_cert_file));
+        if !client_cert_file.is_empty() {
+            options.client_cert = Some(expand_tilde(client_cert_file));
             options.certificate_password = certificate_password.map(str::to_string);
             options.identity()?;
         }

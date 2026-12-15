@@ -73,9 +73,22 @@ impl Store {
         Ok(Store { folder, keychain })
     }
 
+    /// A file's JSON: `None` when there's no file, an error when it is there but can't be read or isn't JSON. A
+    /// byte order mark (Notepad writes one) is skipped.
+    fn read_json(&self, name: &str) -> io::Result<Option<Value>> {
+        let data = match std::fs::read(self.folder.join(name)) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{name} can't be read: {e}"))),
+        };
+        let text = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
+        serde_json::from_slice(text)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{name} isn't valid JSON: {e}")))
+    }
+
     fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
-        let data = std::fs::read(self.folder.join(name)).ok()?;
-        serde_json::from_slice(&data).ok()
+        serde_json::from_value(self.read_json(name).ok()??).ok()
     }
 
     /// Writes the whole file at once: to a file beside it, then moved in place, so a crash never leaves half a file.
@@ -101,9 +114,15 @@ impl Store {
     pub fn connections(&self) -> Vec<ConnectionConfig> {
         let tools = self.tool_paths();
         let paths = self.machine_paths();
-        let saved: Vec<ConnectionConfig> = self.load("connections.json").unwrap_or_default();
-        saved
+        // One by one: an entry this version can't read (a kind or setting from a newer version) doesn't hide the
+        // others. `save_connections` writes it back untouched.
+        let entries = match self.read_json("connections.json") {
+            Ok(Some(Value::Array(entries))) => entries,
+            _ => vec![],
+        };
+        entries
             .into_iter()
+            .filter_map(|entry| serde_json::from_value::<ConnectionConfig>(entry).ok())
             .map(|mut c| {
                 c.local_tool_path = tools.get(&c.id).cloned().unwrap_or_default();
                 c.set_machine_paths(paths.get(&c.id).cloned().unwrap_or_default());
@@ -115,8 +134,30 @@ impl Store {
 
     /// `connections.json` has the same shape as the files that are synced and exported; what belongs to this
     /// computer goes to `tools.json` and `paths.json`.
+    ///
+    /// Entries this version couldn't read are kept at the end, as they were. A list that is there but can't be read at
+    /// all is never overwritten: that would lose every connection in it.
     pub fn save_connections(&self, connections: &[ConnectionConfig]) -> io::Result<()> {
-        self.save(connections, "connections.json")?;
+        let unreadable: Vec<Value> = match self.read_json("connections.json") {
+            Ok(None) => vec![],
+            Ok(Some(Value::Array(entries))) => {
+                entries.into_iter().filter(|e| serde_json::from_value::<ConnectionConfig>(e.clone()).is_err()).collect()
+            }
+            Ok(Some(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "connections.json isn't a list of connections, so it wasn't overwritten.",
+                ))
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("{e}. It wasn't overwritten, so no connection is lost.")))
+            }
+        };
+        let Value::Array(mut list) = serde_json::to_value(connections)? else {
+            return Err(io::Error::other("The connections couldn't be written as a list."));
+        };
+        list.extend(unreadable);
+        self.save(&list, "connections.json")?;
         let mut tools = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for c in connections {

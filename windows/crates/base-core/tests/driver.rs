@@ -12,11 +12,13 @@ struct FakeDriver {
     ran: Vec<String>,
     /// Rows each statement reports as changed, by statement text.
     affected: Vec<(String, u64)>,
+    /// Statements the server refuses.
+    failing: Vec<String>,
 }
 
 impl FakeDriver {
     fn new(kind: DatabaseKind) -> Self {
-        Self { dialect: Dialect::new(kind), ran: vec![], affected: vec![] }
+        Self { dialect: Dialect::new(kind), ran: vec![], affected: vec![], failing: vec![] }
     }
 }
 
@@ -32,6 +34,9 @@ impl Driver for FakeDriver {
     }
     fn execute(&mut self, sql: &str, _row_limit: usize) -> DbResult<Vec<QueryResult>> {
         self.ran.push(sql.to_string());
+        if self.failing.iter().any(|f| f == sql) {
+            return Err(base_core::DatabaseError::new("database is locked"));
+        }
         let n = self.affected.iter().find(|(s, _)| s == sql).map(|(_, n)| *n).unwrap_or(1);
         Ok(vec![QueryResult { affected_rows: Some(n), ..Default::default() }])
     }
@@ -158,4 +163,15 @@ fn apply_writes_the_edits() {
     c.delete(0, &[Some("1".into())]);
     d.apply(&c, &TableRef::new(None, "t"), &[ResultColumn::new("id", "int4")], &["id".into()]).unwrap();
     assert_eq!(d.ran, s(&["BEGIN", "DELETE FROM \"t\" WHERE \"id\" = '1'", "COMMIT"]));
+}
+
+#[test]
+fn a_commit_that_fails_is_rolled_back() {
+    // SQLite can refuse COMMIT (busy, a deferred foreign key). The transaction must not stay open: the user is told
+    // nothing was saved, so nothing may be.
+    let mut d = FakeDriver::new(DatabaseKind::Sqlite);
+    d.failing.push("COMMIT".into());
+    let err = run_as_unit(&mut d, &s(&["UPDATE t SET a = 1 WHERE id = 1"]), true).unwrap_err();
+    assert_eq!(err.message, "database is locked");
+    assert_eq!(d.ran, s(&["BEGIN", "UPDATE t SET a = 1 WHERE id = 1", "COMMIT", "ROLLBACK"]));
 }

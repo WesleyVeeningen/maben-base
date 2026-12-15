@@ -80,9 +80,14 @@ pub fn run_as_unit<D: Driver + ?Sized>(driver: &mut D, statements: &[String], ch
     match driver.dialect().transactions() {
         Transactions::Statements { begin } => {
             driver.execute(begin, usize::MAX)?;
-            let outcome = statements.iter().try_for_each(|s| run(driver, s, check_found));
+            // COMMIT is inside, as in Swift: a COMMIT the server refuses is rolled back too, so no transaction
+            // stays open after the user was told nothing was saved.
+            let outcome = statements
+                .iter()
+                .try_for_each(|s| run(driver, s, check_found))
+                .and_then(|()| driver.execute("COMMIT", usize::MAX).map(|_| ()));
             match outcome {
-                Ok(()) => driver.execute("COMMIT", usize::MAX).map(|_| ()),
+                Ok(()) => Ok(()),
                 Err(e) => {
                     let _ = driver.execute("ROLLBACK", usize::MAX);
                     Err(e)

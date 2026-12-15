@@ -257,6 +257,14 @@ mod credential_manager {
         wide(&format!("{}/{account}", Keychain::SERVICE))
     }
 
+    /// The bytes at `p`, or none when Windows gave no buffer (an empty secret or attribute has a null pointer).
+    unsafe fn bytes<'a>(p: *const u8, len: u32) -> &'a [u8] {
+        if p.is_null() || len == 0 {
+            return &[];
+        }
+        std::slice::from_raw_parts(p, len as usize)
+    }
+
     /// The text of a null-terminated wide string.
     unsafe fn read_wide(p: *const u16) -> String {
         if p.is_null() {
@@ -279,13 +287,14 @@ mod credential_manager {
                     return None;
                 }
                 let c = &*found;
-                let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+                let blob = bytes(c.CredentialBlob, c.CredentialBlobSize);
                 let password = String::from_utf8(blob.to_vec()).ok();
                 let mut binding = None;
-                for i in 0..c.AttributeCount as usize {
+                let attributes = if c.Attributes.is_null() { 0 } else { c.AttributeCount as usize };
+                for i in 0..attributes {
                     let a = &*c.Attributes.add(i);
                     if read_wide(a.Keyword) == BINDING {
-                        let value = std::slice::from_raw_parts(a.Value, a.ValueSize as usize);
+                        let value = bytes(a.Value, a.ValueSize);
                         binding = String::from_utf8(value.to_vec()).ok().filter(|b| !b.is_empty());
                     }
                 }

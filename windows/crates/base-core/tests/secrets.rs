@@ -153,3 +153,29 @@ fn accounts_are_the_id_and_the_slot() {
     assert!(c.secret_binding(SecretSlot::Password).starts_with("v1:"));
     assert_eq!(c.secret_binding(SecretSlot::Password).len(), 3 + 64);
 }
+
+/// The real Credential Manager, on Windows only (the CI job runs it). Each run uses its own account names and
+/// removes them again.
+#[cfg(windows)]
+#[test]
+fn credential_manager_keeps_a_secret_for_its_server_only() {
+    use base_core::secrets::{CredentialVault, SecretVault};
+    let keychain = Keychain::new(CredentialVault);
+    let mut c = connection();
+    c.id = Uuid::new_v4();
+    let (account, binding) = (c.secret_account(SecretSlot::Password), c.secret_binding(SecretSlot::Password));
+    keychain.set(Some("pässwörd ✓"), &account, &binding).unwrap();
+    assert_eq!(lookup(&keychain, &c, SecretSlot::Password), Lookup::Found("pässwörd ✓".into()));
+
+    let mut elsewhere = c.clone();
+    elsewhere.host = "evil.example.net".into();
+    assert_eq!(lookup(&keychain, &elsewhere, SecretSlot::Password), Lookup::Elsewhere);
+
+    // An empty secret has no blob at all in Credential Manager (another tool can write one); reading it back must
+    // not crash.
+    CredentialVault.write(&account, "", "").unwrap();
+    assert_eq!(CredentialVault.read(&account).map(|(p, _)| p), Some(String::new()));
+
+    keychain.set(None, &account, &binding).unwrap();
+    assert_eq!(lookup(&keychain, &c, SecretSlot::Password), Lookup::None);
+}

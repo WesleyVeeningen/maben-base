@@ -267,3 +267,46 @@ fn the_data_folder_is_appdata_unless_a_debug_build_is_told_otherwise() {
     let dev = data_folder(None, None);
     assert!(dev.ends_with("target/dev-data"), "{dev:?}");
 }
+
+#[test]
+fn an_entry_this_version_cant_read_is_kept() {
+    // The Mac app ships first and both share one list: a connection of a kind this version doesn't know yet must
+    // neither hide the others nor be lost when this computer saves.
+    let (store, _, _dir) = store();
+    let json = r#"[
+      {"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "Known", "kind": "postgres"},
+      {"id": "0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0", "name": "Future", "kind": "cockroach", "x": [1, 2]}
+    ]"#;
+    std::fs::write(store.folder.join("connections.json"), json).unwrap();
+    let mut list = store.connections();
+    assert_eq!(list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Known"]);
+    list.push(ConnectionConfig { name: "New".into(), ..Default::default() });
+    store.save_connections(&list).unwrap();
+
+    let saved: serde_json::Value = serde_json::from_str(&read(&store.folder, "connections.json")).unwrap();
+    let names: Vec<&str> = saved.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Known", "New", "Future"]);
+    let future = &saved[2];
+    assert_eq!(future["kind"], "cockroach");
+    assert_eq!(future["x"], serde_json::json!([1, 2]));
+    assert_eq!(store.connections().len(), 2);
+}
+
+#[test]
+fn a_file_with_a_byte_order_mark_loads() {
+    let (store, _, _dir) = store();
+    let mut data = vec![0xEF, 0xBB, 0xBF];
+    data.extend_from_slice(br#"[{"name": "Notepad"}]"#);
+    std::fs::write(store.folder.join("connections.json"), data).unwrap();
+    assert_eq!(store.connections().first().map(|c| c.name.as_str()), Some("Notepad"));
+}
+
+#[test]
+fn a_list_that_cant_be_read_is_never_overwritten() {
+    let (store, _, _dir) = store();
+    std::fs::write(store.folder.join("connections.json"), "[{\"name\": \"half").unwrap();
+    assert!(store.connections().is_empty());
+    let err = store.save_connections(&[ConnectionConfig { name: "New".into(), ..Default::default() }]).unwrap_err();
+    assert!(err.to_string().contains("connections.json"), "{err}");
+    assert_eq!(read(&store.folder, "connections.json"), "[{\"name\": \"half");
+}
