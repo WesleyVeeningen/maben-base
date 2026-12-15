@@ -3,13 +3,17 @@
 
 pub mod connection;
 pub mod connector;
+pub mod crypto;
+pub mod der;
 pub mod design;
 pub mod dialect;
 pub mod driver;
 pub mod export;
 pub mod folders;
 pub mod formats;
+pub mod http;
 pub mod model;
+pub mod net;
 pub mod paths;
 pub mod portability;
 pub mod release_feed;
